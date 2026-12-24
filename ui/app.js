@@ -20,13 +20,16 @@
     }
   });
 
+  const BUILTIN_DEFAULT_L3_PROMPT =
+    "直接输出一个完整的单文件 HTML（包含内联 SVG 与 CSS/JS 动画），用 SVG 绘制一个长腿青蛙骑自行车的 2D 动画。要求：结构完整可直接在浏览器运行，车轮旋转、长腿踩踏板联动与车身律动清晰自然；不要解释、不要使用工具或读取外部文件，只输出完整 HTML 代码。";
+
   const state = {
     accounts: [],
     selectedPins: new Set(),
     filterOn: true,
     filterGpt: true,
     search: "",
-    defaultL3Prompt: "",
+    defaultL3Prompt: BUILTIN_DEFAULT_L3_PROMPT,
     currentRun: null,
     history: [],
     eventSource: null,
@@ -110,13 +113,22 @@
   }
 
   async function api(path, opts = {}) {
+    const headers = { ...(opts.headers || {}) };
+    if (opts.body !== undefined && !headers["Content-Type"]) {
+      headers["Content-Type"] = "application/json";
+    }
     const res = await fetch(`./api${path}`, {
-      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
       ...opts,
+      headers,
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     return data;
+  }
+
+  function autoResizePrompt() {
+    el.l3PromptInput.style.height = "auto";
+    el.l3PromptInput.style.height = `${Math.max(88, el.l3PromptInput.scrollHeight + 4)}px`;
   }
 
   function populateEfforts(efforts, l12Default, l3Default) {
@@ -740,9 +752,17 @@
 
   el.togglePromptBtn.addEventListener("click", (ev) => {
     ev.stopPropagation();
-    const open = el.promptEditor.classList.toggle("hidden");
-    el.togglePromptBtn.textContent = open ? "自定义提示词 ▾" : "收起提示词 ▴";
+    const isNowHidden = el.promptEditor.classList.toggle("hidden");
+    el.togglePromptBtn.textContent = isNowHidden ? "自定义提示词 ▾" : "收起提示词 ▴";
+    if (!isNowHidden) {
+      if (!el.l3PromptInput.value.trim()) {
+        el.l3PromptInput.value = state.defaultL3Prompt;
+      }
+      requestAnimationFrame(autoResizePrompt);
+    }
   });
+
+  el.l3PromptInput.addEventListener("input", autoResizePrompt);
 
   el.savePromptBtn.addEventListener("click", async () => {
     try {
@@ -759,6 +779,7 @@
 
   el.resetPromptBtn.addEventListener("click", async () => {
     el.l3PromptInput.value = state.defaultL3Prompt;
+    autoResizePrompt();
     try {
       await api("/settings", {
         method: "POST",
@@ -878,6 +899,10 @@
       showError(`初始化失败: ${err.message}`);
     }
   }
+
+  // Pre-populate default prompt & efforts immediately so UI is ready before bootstrap resolves
+  el.l3PromptInput.value = state.defaultL3Prompt;
+  populateEfforts(["none", "minimal", "low", "medium", "high", "xhigh"], "low", "medium");
 
   bootstrap();
 })();

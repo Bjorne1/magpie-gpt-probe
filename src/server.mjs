@@ -26,12 +26,35 @@ function loadStaticAssets() {
   ]);
 }
 
-function sendJson(res, status, data) {
+function buildCorsHeaders(req) {
+  const origin = req.headers.origin;
+  if (!origin) return {};
+  return {
+    "Access-Control-Allow-Origin": origin,
+    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+    Vary: "Origin",
+  };
+}
+
+function isAllowedOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin || origin === "null") return true;
+  const host = String(req.headers.host || "").toLowerCase();
+  const normalized = String(origin).toLowerCase();
+  if (normalized === `http://${host}` || normalized === `https://${host}`) return true;
+  if (/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(normalized)) return true;
+  return false;
+}
+
+function sendJson(req, res, status, data) {
   const payload = JSON.stringify(data);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
     "Content-Length": Buffer.byteLength(payload),
+    ...buildCorsHeaders(req),
   });
   res.end(payload);
 }
@@ -101,30 +124,50 @@ export async function startProbeServer({
       const pathname = url.pathname;
       const method = (req.method || "GET").toUpperCase();
 
+      if (!isAllowedOrigin(req)) {
+        res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "Origin not allowed" }));
+        return;
+      }
+
+      // CORS preflight for Magpie sandboxed iframe (Origin: null)
+      if (method === "OPTIONS") {
+        res.writeHead(204, {
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          ...buildCorsHeaders(req),
+        });
+        res.end();
+        return;
+      }
+
       // Static UI assets served from memory cache
       if (method === "GET" && assets.has(pathname)) {
         const asset = assets.get(pathname);
+        const isHtml = pathname === "/" || pathname === "/index.html";
         res.writeHead(200, {
           "Content-Type": asset.type,
           "Cache-Control": "no-cache",
+          "X-Content-Type-Options": "nosniff",
           "Content-Length": asset.body.length,
+          ...(isHtml ? {} : buildCorsHeaders(req)),
         });
         res.end(asset.body);
         return;
       }
 
       if (method === "GET" && pathname === "/api/health") {
-        sendJson(res, 200, { ok: true, service: SERVICE_ID, port, gatewayUrl });
+        sendJson(req, res, 200, { ok: true, service: SERVICE_ID, port, gatewayUrl });
         return;
       }
 
       if (method === "POST" && pathname === "/api/_retire") {
         const token = req.headers["x-probe-retire-secret"];
         if (token !== retireSecret) {
-          sendJson(res, 403, { error: "Forbidden" });
+          sendJson(req, res, 403, { error: "Forbidden" });
           return;
         }
-        sendJson(res, 200, { ok: true });
+        sendJson(req, res, 200, { ok: true });
         setTimeout(closeSelf, 30);
         return;
       }
@@ -141,7 +184,7 @@ export async function startProbeServer({
         } catch (err) {
           gatewayError = String(err?.message || err);
         }
-        sendJson(res, 200, {
+        sendJson(req, res, 200, {
           gatewayUrl,
           gatewayError,
           accounts,
@@ -162,25 +205,25 @@ export async function startProbeServer({
           apiKey,
           signal: AbortSignal.timeout(5000),
         });
-        sendJson(res, 200, { accounts });
+        sendJson(req, res, 200, { accounts });
         return;
       }
 
       if (method === "POST" && pathname === "/api/settings") {
         const body = await readJsonBody(req);
         const saved = storage.saveSettings(body);
-        sendJson(res, 200, { settings: saved });
+        sendJson(req, res, 200, { settings: saved });
         return;
       }
 
       if (method === "GET" && pathname === "/api/bank/status") {
-        sendJson(res, 200, { bank: getBankStatus(dataDir) });
+        sendJson(req, res, 200, { bank: getBankStatus(dataDir) });
         return;
       }
 
       if (method === "POST" && pathname === "/api/bank/refresh") {
         const detector = await ensureDetector(dataDir, { forceRefresh: true });
-        sendJson(res, 200, {
+        sendJson(req, res, 200, {
           ok: true,
           builtAt: detector.builtAt,
           bank: getBankStatus(dataDir),
@@ -189,13 +232,13 @@ export async function startProbeServer({
       }
 
       if (method === "GET" && pathname === "/api/history") {
-        sendJson(res, 200, { history: storage.getHistory() });
+        sendJson(req, res, 200, { history: storage.getHistory() });
         return;
       }
 
       if (method === "DELETE" && pathname === "/api/history") {
         storage.clearHistory();
-        sendJson(res, 200, { ok: true });
+        sendJson(req, res, 200, { ok: true });
         return;
       }
 
@@ -213,7 +256,7 @@ export async function startProbeServer({
           l3Prompt: body.l3Prompt,
         });
         const run = runner.startRun(body);
-        sendJson(res, 200, { runId: run.id, run });
+        sendJson(req, res, 200, { runId: run.id, run });
         return;
       }
 
@@ -223,21 +266,21 @@ export async function startProbeServer({
         if (!sub && method === "GET") {
           const run = runner.getRun(runId);
           if (!run) {
-            sendJson(res, 404, { error: "Run not found" });
+            sendJson(req, res, 404, { error: "Run not found" });
             return;
           }
-          sendJson(res, 200, { run });
+          sendJson(req, res, 200, { run });
           return;
         }
         if (sub === "cancel" && method === "POST") {
           const ok = runner.cancelRun(runId);
-          sendJson(res, 200, { ok });
+          sendJson(req, res, 200, { ok });
           return;
         }
         if (sub === "events" && method === "GET") {
           const run = runner.getRun(runId);
           if (!run) {
-            sendJson(res, 404, { error: "Run not found" });
+            sendJson(req, res, 404, { error: "Run not found" });
             return;
           }
           res.writeHead(200, {
@@ -245,6 +288,7 @@ export async function startProbeServer({
             "Cache-Control": "no-cache, no-transform",
             Connection: "keep-alive",
             "X-Accel-Buffering": "no",
+            ...buildCorsHeaders(req),
           });
           res.flushHeaders?.();
 
@@ -279,10 +323,10 @@ export async function startProbeServer({
         }
       }
 
-      sendJson(res, 404, { error: "Not found" });
+      sendJson(req, res, 404, { error: "Not found" });
     } catch (err) {
       if (!res.headersSent) {
-        sendJson(res, 500, { error: String(err?.message || err) });
+        sendJson(req, res, 500, { error: String(err?.message || err) });
       } else {
         res.end();
       }

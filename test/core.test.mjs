@@ -234,9 +234,28 @@ describe("HTTP server + mock Magpie gateway integration", () => {
     });
 
     try {
-      const boot = await fetch(`${srv.url}/api/bootstrap`).then((r) => r.json());
+      // Verify CORS preflight & Origin: null (Magpie sandboxed iframe)
+      const optRes = await fetch(`${srv.url}/api/bootstrap`, {
+        method: "OPTIONS",
+        headers: { Origin: "null" },
+      });
+      expect(optRes.status).toBe(204);
+      expect(optRes.headers.get("access-control-allow-origin")).toBe("null");
+
+      const bootRes = await fetch(`${srv.url}/api/bootstrap`, {
+        headers: { Origin: "null" },
+      });
+      expect(bootRes.status).toBe(200);
+      expect(bootRes.headers.get("access-control-allow-origin")).toBe("null");
+      const boot = await bootRes.json();
       expect(boot.accounts.length).toBe(1);
       expect(boot.accounts[0].official).toBe(true);
+
+      // Untrusted external origin must be rejected
+      const evilRes = await fetch(`${srv.url}/api/bootstrap`, {
+        headers: { Origin: "https://evil.example" },
+      });
+      expect(evilRes.status).toBe(403);
 
       // Persist custom L3 prompt
       const saved = await fetch(`${srv.url}/api/settings`, {
