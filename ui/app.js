@@ -21,7 +21,7 @@
   });
 
   const BUILTIN_DEFAULT_L3_PROMPT =
-    "直接输出一个完整的单文件 HTML（包含内联 SVG 与 CSS/JS 动画），用 SVG 绘制一个长腿青蛙骑自行车的 2D 动画。要求：结构完整可直接在浏览器运行，车轮旋转、长腿踩踏板联动与车身律动清晰自然；不要解释、不要使用工具或读取外部文件，只输出完整 HTML 代码。";
+    "直接在项目根目录创建一个HTML，内容是SVG绘制一个长腿青蛙骑自行车的2D动画，不要测试，别用子代理，别读取其他文件，就直接出就行。";
 
   const state = {
     accounts: [],
@@ -196,7 +196,13 @@
     el.modelOptions.innerHTML = sorted.map((m) => `<option value="${esc(m)}"></option>`).join("");
   }
 
+  function syncMatchModelChipLabel() {
+    const m = el.modelInput.value.trim();
+    el.filterMatchModelBtn.textContent = m ? `仅含 ${m}` : "仅含目标模型";
+  }
+
   function renderAccounts() {
+    syncMatchModelChipLabel();
     const visible = getVisibleAccounts();
     updateSelectionCounts(visible.length);
 
@@ -756,7 +762,17 @@
     renderAccounts();
   });
 
-  el.modelInput.addEventListener("input", () => renderAccounts());
+  let modelSaveTimer = null;
+  el.modelInput.addEventListener("input", () => {
+    renderAccounts();
+    clearTimeout(modelSaveTimer);
+    const val = el.modelInput.value.trim();
+    if (val) {
+      modelSaveTimer = setTimeout(() => {
+        api("/settings", { method: "POST", body: JSON.stringify({ model: val }) }).catch(() => {});
+      }, 500);
+    }
+  });
 
   el.refreshAcctBtn.addEventListener("click", async () => {
     showError("");

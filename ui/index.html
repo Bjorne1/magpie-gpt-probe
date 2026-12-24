@@ -89,24 +89,34 @@
         </div>
 
         <div class="layer-cards">
-          <label class="layer-card checked" id="cardL1">
+          <div class="layer-card checked" id="cardL1">
             <input type="checkbox" id="chkL1" checked>
             <div class="layer-body">
               <div class="layer-top">
-                <span>L1 · 硬信号探针（top_p + 音频模态）</span>
-                <span class="pill-subtle">极省流 ~90 tok</span>
+                <label class="clickable" for="chkL1">L1 · 硬信号探针（top_p + 音频模态）</label>
+                <div class="layer-top-right">
+                  <span class="pill-subtle">极省流 ~90 tok</span>
+                  <a class="ext-link" href="https://github.com/ninehills/codex-probe" target="_blank" rel="noopener noreferrer" title="打开来源：codex-probe">
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 2.5h4v4"/><path d="M6.5 9.5l7-7"/><path d="M12.5 9v3.5a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1H7"/></svg>
+                  </a>
+                </div>
               </div>
               <div class="layer-desc">文本采样参数偏移检查 + 0.5s 合成双音 WAV 音频输入识别（官方降智首选）</div>
             </div>
-          </label>
+          </div>
 
           <div class="layer-card" id="cardL2">
             <input type="checkbox" id="chkL2">
             <div class="layer-body">
-              <label class="layer-top clickable" for="chkL2">
-                <span>L2 · Dubias 行为指纹（lmfpd 本地算分）</span>
-                <span class="pill-subtle" id="bankStatusPill">参考库按需下载</span>
-              </label>
+              <div class="layer-top">
+                <label class="clickable" for="chkL2">L2 · Dubias 行为指纹（lmfpd 本地算分）</label>
+                <div class="layer-top-right">
+                  <span class="pill-subtle" id="bankStatusPill">参考库按需下载</span>
+                  <a class="ext-link" href="https://lm.ikale.io/" target="_blank" rel="noopener noreferrer" title="打开来源：lm.ikale.io">
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 2.5h4v4"/><path d="M6.5 9.5l7-7"/><path d="M12.5 9v3.5a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1H7"/></svg>
+                  </a>
+                </div>
+              </div>
               <div class="inline-subopt">
                 <span>采样轮数：</span>
                 <select class="select select-xs" id="l2RoundsSelect">
@@ -123,7 +133,12 @@
             <div class="layer-body">
               <div class="layer-top">
                 <label class="clickable" for="chkL3">L3 · 视觉盲测（SVG 动画 · 沙箱并排对比）</label>
-                <button class="btn btn-xs" type="button" id="togglePromptBtn">自定义提示词 ▾</button>
+                <div class="layer-top-right">
+                  <button class="btn btn-xs" type="button" id="togglePromptBtn">自定义提示词 ▾</button>
+                  <a class="ext-link" href="https://codex-reset-radar.pages.dev/#overview-artwork" target="_blank" rel="noopener noreferrer" title="打开来源：codex-reset-radar">
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 2.5h4v4"/><path d="M6.5 9.5l7-7"/><path d="M12.5 9v3.5a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1H7"/></svg>
+                  </a>
+                </div>
               </div>
               <div class="layer-desc">单文件 HTML/SVG 2D 动画盲测，默认长腿青蛙骑自行车，支持自由修改提示词</div>
               <div class="prompt-editor hidden" id="promptEditor">

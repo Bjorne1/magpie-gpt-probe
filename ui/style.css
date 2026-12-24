@@ -359,6 +359,33 @@ html, body {
   font-weight: 600;
   flex-wrap: wrap;
 }
+.layer-top-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ext-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--muted-fg);
+  text-decoration: none;
+  transition: color .12s, border-color .12s, background .12s;
+}
+.ext-link:hover {
+  color: var(--fg);
+  border-color: var(--primary);
+  background: var(--accent);
+}
+.ext-link svg {
+  width: 12px;
+  height: 12px;
+}
 .clickable { cursor: pointer; }
 .layer-desc {
   font-size: 11px;
