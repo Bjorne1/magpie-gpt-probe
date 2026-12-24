@@ -1,0 +1,333 @@
+import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { DEFAULT_L3_PROMPT, REASONING_EFFORTS } from "./config.mjs";
+import { fetchMagpieAccounts } from "./gateway.mjs";
+import { ensureDetector, getBankStatus } from "./l2-fingerprint.mjs";
+import { createProbeRunner } from "./runner.mjs";
+import { createStorage } from "./storage.mjs";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const ROOT_DIR = join(__dirname, "..");
+const UI_DIR = join(ROOT_DIR, "ui");
+const PAGE_DIR = join(ROOT_DIR, "page");
+
+const SERVICE_ID = "magpie-gpt-probe";
+
+function loadStaticAssets() {
+  return new Map([
+    ["/", { body: readFileSync(join(UI_DIR, "index.html")), type: "text/html; charset=utf-8" }],
+    ["/index.html", { body: readFileSync(join(UI_DIR, "index.html")), type: "text/html; charset=utf-8" }],
+    ["/style.css", { body: readFileSync(join(UI_DIR, "style.css")), type: "text/css; charset=utf-8" }],
+    ["/app.js", { body: readFileSync(join(UI_DIR, "app.js")), type: "application/javascript; charset=utf-8" }],
+    ["/icon.svg", { body: readFileSync(join(PAGE_DIR, "icon.svg")), type: "image/svg+xml" }],
+  ]);
+}
+
+function sendJson(res, status, data) {
+  const payload = JSON.stringify(data);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Content-Length": Buffer.byteLength(payload),
+  });
+  res.end(payload);
+}
+
+async function readJsonBody(req, maxBytes = 1_048_576) {
+  let total = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      throw new Error("Request body too large");
+    }
+    chunks.push(chunk);
+  }
+  if (chunks.length === 0) return {};
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  return raw ? JSON.parse(raw) : {};
+}
+
+async function tryRetireExistingOwner(port, ownerFile) {
+  try {
+    if (!existsSync(ownerFile)) return false;
+    const saved = JSON.parse(readFileSync(ownerFile, "utf8"));
+    if (!saved?.secret || Number(saved.port) !== port) return false;
+    const res = await fetch(`http://127.0.0.1:${port}/api/_retire`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Probe-Retire-Secret": saved.secret,
+      },
+      body: "{}",
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!res.ok) return false;
+    await new Promise((r) => setTimeout(r, 150));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function startProbeServer({
+  port,
+  gatewayUrl,
+  apiKey = "",
+  dataDir,
+  host = "127.0.0.1",
+}) {
+  const storage = createStorage(dataDir);
+  const runner = createProbeRunner({ gatewayUrl, apiKey, storage });
+  const assets = loadStaticAssets();
+  const retireSecret = randomBytes(24).toString("hex");
+  const ownerFile = join(dataDir, "service-owner.json");
+
+  let server;
+  const closeSelf = () => {
+    runner.cancelAll();
+    if (server) {
+      server.close();
+      server.closeAllConnections?.();
+    }
+  };
+
+  server = http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+      const pathname = url.pathname;
+      const method = (req.method || "GET").toUpperCase();
+
+      // Static UI assets served from memory cache
+      if (method === "GET" && assets.has(pathname)) {
+        const asset = assets.get(pathname);
+        res.writeHead(200, {
+          "Content-Type": asset.type,
+          "Cache-Control": "no-cache",
+          "Content-Length": asset.body.length,
+        });
+        res.end(asset.body);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/health") {
+        sendJson(res, 200, { ok: true, service: SERVICE_ID, port, gatewayUrl });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/_retire") {
+        const token = req.headers["x-probe-retire-secret"];
+        if (token !== retireSecret) {
+          sendJson(res, 403, { error: "Forbidden" });
+          return;
+        }
+        sendJson(res, 200, { ok: true });
+        setTimeout(closeSelf, 30);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/bootstrap") {
+        let accounts = [];
+        let gatewayError = null;
+        try {
+          accounts = await fetchMagpieAccounts({
+            gatewayUrl,
+            apiKey,
+            signal: AbortSignal.timeout(4000),
+          });
+        } catch (err) {
+          gatewayError = String(err?.message || err);
+        }
+        sendJson(res, 200, {
+          gatewayUrl,
+          gatewayError,
+          accounts,
+          settings: storage.getSettings(),
+          defaults: {
+            l3Prompt: DEFAULT_L3_PROMPT,
+            efforts: REASONING_EFFORTS,
+          },
+          bank: getBankStatus(dataDir),
+          history: storage.getHistory(),
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/accounts") {
+        const accounts = await fetchMagpieAccounts({
+          gatewayUrl,
+          apiKey,
+          signal: AbortSignal.timeout(5000),
+        });
+        sendJson(res, 200, { accounts });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/settings") {
+        const body = await readJsonBody(req);
+        const saved = storage.saveSettings(body);
+        sendJson(res, 200, { settings: saved });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/bank/status") {
+        sendJson(res, 200, { bank: getBankStatus(dataDir) });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/bank/refresh") {
+        const detector = await ensureDetector(dataDir, { forceRefresh: true });
+        sendJson(res, 200, {
+          ok: true,
+          builtAt: detector.builtAt,
+          bank: getBankStatus(dataDir),
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/history") {
+        sendJson(res, 200, { history: storage.getHistory() });
+        return;
+      }
+
+      if (method === "DELETE" && pathname === "/api/history") {
+        storage.clearHistory();
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/probe") {
+        const body = await readJsonBody(req);
+        // Persist user's latest settings automatically
+        storage.saveSettings({
+          model: body.model,
+          protocol: body.protocol,
+          l12Effort: body.l12Effort,
+          l3Effort: body.l3Effort,
+          l2Rounds: body.l2Rounds,
+          shortCircuitOnL1Fail: body.shortCircuitOnL1Fail,
+          concurrency: body.concurrency,
+          l3Prompt: body.l3Prompt,
+        });
+        const run = runner.startRun(body);
+        sendJson(res, 200, { runId: run.id, run });
+        return;
+      }
+
+      const probeMatch = pathname.match(/^\/api\/probe\/([a-zA-Z0-9_-]+)(?:\/(events|cancel))?$/);
+      if (probeMatch) {
+        const [, runId, sub] = probeMatch;
+        if (!sub && method === "GET") {
+          const run = runner.getRun(runId);
+          if (!run) {
+            sendJson(res, 404, { error: "Run not found" });
+            return;
+          }
+          sendJson(res, 200, { run });
+          return;
+        }
+        if (sub === "cancel" && method === "POST") {
+          const ok = runner.cancelRun(runId);
+          sendJson(res, 200, { ok });
+          return;
+        }
+        if (sub === "events" && method === "GET") {
+          const run = runner.getRun(runId);
+          if (!run) {
+            sendJson(res, 404, { error: "Run not found" });
+            return;
+          }
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache, no-transform",
+            Connection: "keep-alive",
+            "X-Accel-Buffering": "no",
+          });
+          res.flushHeaders?.();
+
+          const sendEvent = (name, data) => {
+            if (res.writableEnded) return;
+            res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
+          };
+
+          sendEvent("snapshot", run);
+          if (run.status !== "running") {
+            sendEvent("run_done", run);
+            res.end();
+            return;
+          }
+
+          const unsubscribe = runner.subscribe(runId, (name, data) => {
+            sendEvent(name, data);
+            if (name === "run_done") {
+              res.end();
+            }
+          });
+
+          const heartbeat = setInterval(() => {
+            if (!res.writableEnded) res.write(": ping\n\n");
+          }, 15000);
+
+          req.on("close", () => {
+            clearInterval(heartbeat);
+            unsubscribe?.();
+          });
+          return;
+        }
+      }
+
+      sendJson(res, 404, { error: "Not found" });
+    } catch (err) {
+      if (!res.headersSent) {
+        sendJson(res, 500, { error: String(err?.message || err) });
+      } else {
+        res.end();
+      }
+    }
+  });
+
+  const listen = () =>
+    new Promise((resolve, reject) => {
+      const onErr = (err) => reject(err);
+      server.once("error", onErr);
+      server.listen(port, host, () => {
+        server.off("error", onErr);
+        resolve();
+      });
+    });
+
+  try {
+    await listen();
+  } catch (err) {
+    if (err?.code === "EADDRINUSE") {
+      const retired = await tryRetireExistingOwner(port, ownerFile);
+      if (retired) {
+        await listen();
+      } else {
+        throw err;
+      }
+    } else {
+      throw err;
+    }
+  }
+
+  try {
+    writeFileSync(
+      ownerFile,
+      JSON.stringify({ pid: process.pid, port, secret: retireSecret }),
+      { encoding: "utf8", mode: 0o600 }
+    );
+  } catch {}
+
+  const actualPort = server.address()?.port ?? port;
+  return {
+    port: actualPort,
+    url: `http://${host}:${actualPort}`,
+    close: closeSelf,
+    storage,
+    runner,
+  };
+}

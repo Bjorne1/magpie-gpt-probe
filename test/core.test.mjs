@@ -1,0 +1,280 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import http from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { evaluateL1Verdict } from "../src/l1-probe.mjs";
+import { extractHtmlArtifact, inspectHtmlArtifact } from "../src/l3-visual.mjs";
+import { createProbeRunner } from "../src/runner.mjs";
+import { startProbeServer } from "../src/server.mjs";
+import { createStorage } from "../src/storage.mjs";
+import { PROBE_WAV_BASE64, PROBE_WAV_BUFFER, PROBE_WAV_BYTES } from "../src/wav.mjs";
+
+const tempDirs = [];
+function makeTempDir() {
+  const dir = mkdtempSync(join(tmpdir(), "magpie-gpt-probe-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterAll(() => {
+  for (const dir of tempDirs) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {}
+  }
+});
+
+describe("WAV probe generator", () => {
+  test("produces valid 0.5s 16kHz 16-bit mono PCM WAV", () => {
+    expect(PROBE_WAV_BUFFER.subarray(0, 4).toString("ascii")).toBe("RIFF");
+    expect(PROBE_WAV_BUFFER.subarray(8, 12).toString("ascii")).toBe("WAVE");
+    expect(PROBE_WAV_BYTES).toBe(44 + 16000 * 0.5 * 2);
+    expect(PROBE_WAV_BASE64.length).toBeGreaterThan(10000);
+  });
+});
+
+describe("L1 verdict logic", () => {
+  test("marks normal when top_p=1.0 and audio recognized", () => {
+    const v = evaluateL1Verdict(
+      { ok: true, httpStatus: 200, topP: 1.0, reply: "OK" },
+      { ok: true, httpStatus: 200, topP: 1.0, reply: "A short high-pitched electronic beep." },
+      "responses"
+    );
+    expect(v.status).toBe("ok");
+    expect(v.topPStatus).toBe("ok");
+    expect(v.audioStatus).toBe("ok");
+  });
+
+  test("marks degraded when top_p deviates (0.98)", () => {
+    const v = evaluateL1Verdict(
+      { ok: true, httpStatus: 200, topP: 0.98, reply: "OK" },
+      { ok: true, httpStatus: 200, topP: 0.98, reply: "Beep sound." },
+      "responses"
+    );
+    expect(v.status).toBe("degraded");
+    expect(v.topPStatus).toBe("degraded");
+  });
+
+  test("marks degraded when audio returns HTTP 400", () => {
+    const v = evaluateL1Verdict(
+      { ok: true, httpStatus: 200, topP: 1.0, reply: "OK" },
+      { ok: false, httpStatus: 400, error: "invalid_request_error" },
+      "responses"
+    );
+    expect(v.status).toBe("degraded");
+    expect(v.audioStatus).toBe("degraded");
+  });
+
+  test("marks degraded when proxy strips audio and model says no audio attached", () => {
+    const v = evaluateL1Verdict(
+      { ok: true, httpStatus: 200, topP: 1.0, reply: "OK" },
+      { ok: true, httpStatus: 200, topP: 1.0, reply: "I cannot hear the audio because no audio file was provided." },
+      "responses"
+    );
+    expect(v.status).toBe("degraded");
+    expect(v.audioStatus).toBe("degraded");
+  });
+
+  test("allows Chat protocol with omitted top_p when audio passes", () => {
+    const v = evaluateL1Verdict(
+      { ok: true, httpStatus: 200, topP: null, reply: "OK" },
+      { ok: true, httpStatus: 200, topP: null, reply: "Two electronic beeps." },
+      "chat"
+    );
+    expect(v.status).toBe("ok");
+    expect(v.topPStatus).toBe("na");
+  });
+});
+
+describe("L3 HTML extraction and inspection", () => {
+  test("extracts fenced html block and detects SVG + animation", () => {
+    const raw =
+      "Here is the animation:\n```html\n<!doctype html><html><head><style>@keyframes spin{to{transform:rotate(360deg)}}</style></head><body><svg><circle cx='10' cy='10' r='5'/><path d='M0 0 L10 10'/></svg></body></html>\n```";
+    const html = extractHtmlArtifact(raw);
+    expect(html.startsWith("<!doctype html>")).toBe(true);
+    const stats = inspectHtmlArtifact(html);
+    expect(stats.hasSvg).toBe(true);
+    expect(stats.hasAnimation).toBe(true);
+    expect(stats.isClosed).toBe(true);
+    expect(stats.svgElements).toBe(2);
+  });
+
+  test("wraps bare svg into valid HTML document", () => {
+    const html = extractHtmlArtifact("<svg viewBox='0 0 100 100'><rect width='10' height='10'/></svg>");
+    expect(html).toContain("<!doctype html>");
+    expect(html).toContain("<svg");
+  });
+});
+
+describe("Runner short-circuit and orchestration", () => {
+  test("immediately skips L2 and L3 when L1 detects downgrade", async () => {
+    const storage = createStorage(makeTempDir());
+    let l2Called = 0;
+    let l3Called = 0;
+
+    const runner = createProbeRunner({
+      gatewayUrl: "http://127.0.0.1:1",
+      storage,
+      l1Runner: async () => ({
+        status: "degraded",
+        topP: 0.98,
+        topPStatus: "degraded",
+        audioStatus: "degraded",
+        reasons: ["top_p 偏移"],
+        usage: { inputTokens: 20, outputTokens: 10, cachedTokens: 0, uncachedInputTokens: 20, reasoningTokens: 0, totalTokens: 30 },
+        elapsedMs: 12,
+      }),
+      l2Runner: async () => {
+        l2Called++;
+        return { status: "ok" };
+      },
+      l3Runner: async () => {
+        l3Called++;
+        return { status: "ok", html: "<svg></svg>" };
+      },
+    });
+
+    const done = new Promise((resolve) => {
+      const run = runner.startRun({
+        accounts: [{ pin: "jws/1", provider: "jws", label: "test" }],
+        model: "gpt-6.3-astra",
+        layers: { l1: true, l2: true, l3: true },
+        shortCircuitOnL1Fail: true,
+      });
+      runner.subscribe(run.id, (ev, data) => {
+        if (ev === "run_done") resolve(data);
+      });
+    });
+
+    const finalRun = await done;
+    expect(l2Called).toBe(0);
+    expect(l3Called).toBe(0);
+    expect(finalRun.items[0].verdict).toBe("degraded");
+    expect(finalRun.items[0].shortCircuited).toBe(true);
+    expect(finalRun.items[0].l2.status).toBe("skipped");
+    expect(finalRun.items[0].l3.status).toBe("skipped");
+  });
+});
+
+describe("HTTP server + mock Magpie gateway integration", () => {
+  test("serves bootstrap, persists custom L3 prompt, and runs L1+L3 end-to-end", async () => {
+    // Start a tiny mock Magpie gateway
+    const mockGateway = http.createServer(async (req, res) => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      if (url.pathname === "/v1/magpie/accounts") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                provider: "codex",
+                providerName: "codex",
+                id: "acc1",
+                pin: "codex/acc1",
+                kind: "account",
+                label: "demo",
+                on: true,
+                models: ["gpt-6.3-astra"],
+              },
+            ],
+          })
+        );
+        return;
+      }
+      if (url.pathname === "/v1/responses") {
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        const content = body.input?.[0]?.content || [];
+        const hasAudio = content.some((p) => p.type === "input_audio");
+        const promptText = content.find((p) => p.type === "input_text")?.text || "";
+
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        const reply = hasAudio
+          ? "A short high-pitched electronic beep."
+          : promptText.includes("CUSTOM_FROG")
+          ? "<!doctype html><html><style>@keyframes w{to{transform:rotate(1turn)}}</style><body><svg><circle cx='10' cy='10' r='5'/></svg></body></html>"
+          : "OK";
+        res.write(
+          `data: ${JSON.stringify({
+            type: "response.created",
+            response: { model: body.model, top_p: 1.0, temperature: 1.0, service_tier: "auto" },
+          })}\n\n`
+        );
+        res.write(
+          `data: ${JSON.stringify({ type: "response.output_text.delta", delta: reply })}\n\n`
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            type: "response.completed",
+            response: {
+              model: body.model,
+              top_p: 1.0,
+              temperature: 1.0,
+              service_tier: "default",
+              usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 },
+            },
+          })}\n\n`
+        );
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise((r) => mockGateway.listen(0, "127.0.0.1", r));
+    const gwPort = mockGateway.address().port;
+
+    const srv = await startProbeServer({
+      port: 0,
+      gatewayUrl: `http://127.0.0.1:${gwPort}`,
+      dataDir: makeTempDir(),
+    });
+
+    try {
+      const boot = await fetch(`${srv.url}/api/bootstrap`).then((r) => r.json());
+      expect(boot.accounts.length).toBe(1);
+      expect(boot.accounts[0].official).toBe(true);
+
+      // Persist custom L3 prompt
+      const saved = await fetch(`${srv.url}/api/settings`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ l3Prompt: "CUSTOM_FROG animation please" }),
+      }).then((r) => r.json());
+      expect(saved.settings.l3Prompt).toBe("CUSTOM_FROG animation please");
+
+      // Run L1 + L3
+      const started = await fetch(`${srv.url}/api/probe`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          accounts: boot.accounts,
+          model: "gpt-6.3-astra",
+          protocol: "responses",
+          l12Effort: "low",
+          l3Effort: "medium",
+          l3Prompt: saved.settings.l3Prompt,
+          layers: { l1: true, l2: false, l3: true },
+        }),
+      }).then((r) => r.json());
+
+      // Wait for completion via SSE
+      const sseRes = await fetch(`${srv.url}/api/probe/${started.runId}/events`);
+      const sseText = await sseRes.text();
+      expect(sseText).toContain("event: run_done");
+
+      const finalRes = await fetch(`${srv.url}/api/probe/${started.runId}`).then((r) => r.json());
+      expect(finalRes.run.status).toBe("done");
+      expect(finalRes.run.items[0].verdict).toBe("ok");
+      expect(finalRes.run.items[0].l1.topP).toBe(1.0);
+      expect(finalRes.run.items[0].l3.stats.hasSvg).toBe(true);
+      expect(finalRes.run.items[0].l3.stats.hasAnimation).toBe(true);
+    } finally {
+      srv.close();
+      mockGateway.close();
+    }
+  });
+});

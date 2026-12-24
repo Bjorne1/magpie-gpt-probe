@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>GPT 降智检测</title>
+  <link rel="icon" href="./icon.svg">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <img class="logo" src="./icon.svg" alt="GPT Probe">
+        <div>
+          <div class="brand-title">
+            <span>GPT 降智检测</span>
+            <span class="pill-subtle">按需触发 · 打开零请求</span>
+            <span class="pill-subtle" id="gatewayBadge">连接中…</span>
+          </div>
+          <div class="brand-sub">复用 Magpie 账号（X-Magpie-Account 精准锁定）· 协议 L1 + Dubias 指纹 L2 + 视觉盲测 L3</div>
+        </div>
+      </div>
+      <div class="top-actions">
+        <button class="btn" type="button" data-preset="official">官方体检 (L1)</button>
+        <button class="btn" type="button" data-preset="third">第三方验真 (L1+L2)</button>
+        <button class="btn" type="button" data-preset="full">一键全测 (L1+L2+L3)</button>
+        <button class="btn btn-danger hidden" type="button" id="cancelBtn">■ 停止检测</button>
+        <button class="btn btn-primary" type="button" id="runBtn">▶ 开始检测 (0 账号)</button>
+      </div>
+    </header>
+
+    <div class="banner hidden" id="errorBanner"></div>
+
+    <section class="grid-2">
+      <!-- Left: Accounts -->
+      <div class="panel">
+        <div class="panel-head">
+          <span class="panel-title">1. 选择服务商与账号（单选 / 多选）</span>
+          <div class="head-right">
+            <span class="panel-meta" id="selCount">已选 0</span>
+            <button class="btn btn-xs" type="button" id="selectAllBtn">全选可见</button>
+            <button class="btn btn-xs" type="button" id="clearSelBtn">清空</button>
+            <button class="btn btn-xs" type="button" id="refreshAcctBtn" title="刷新 Magpie 账号列表">刷新</button>
+          </div>
+        </div>
+
+        <div class="filter-row">
+          <input class="input search-input" id="searchInput" type="search" placeholder="筛选服务商 / 账号标签…">
+          <button class="chip-toggle on" type="button" id="filterOnBtn">仅已启用</button>
+          <button class="chip-toggle on" type="button" id="filterGptBtn">GPT 相关</button>
+        </div>
+
+        <div class="account-list" id="accountList">
+          <div class="empty-state">正在读取 Magpie 已接入账号…</div>
+        </div>
+      </div>
+
+      <!-- Right: Probe Config -->
+      <div class="panel">
+        <div class="panel-head">
+          <span class="panel-title">2. 模型、思考强度与检测层</span>
+          <span class="panel-meta" id="estTok">预估 ~90 tok / 账号</span>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label class="label" for="modelInput">目标模型 <span class="hint">可下拉 / 可手输</span></label>
+            <input class="input mono" id="modelInput" list="modelOptions" value="gpt-6.3-astra" autocomplete="off">
+            <datalist id="modelOptions"></datalist>
+          </div>
+          <div class="field">
+            <label class="label" for="protocolSelect">接口协议</label>
+            <select class="select" id="protocolSelect">
+              <option value="responses">Responses (/v1/responses)</option>
+              <option value="chat">Chat Completions (/v1/chat/completions)</option>
+              <option value="auto">自动（Responses 不支持则回退 Chat）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="label" for="l12EffortSelect">L1 / L2 思考强度</label>
+            <select class="select" id="l12EffortSelect"></select>
+          </div>
+          <div class="field">
+            <label class="label" for="l3EffortSelect">L3 思考强度</label>
+            <select class="select" id="l3EffortSelect"></select>
+          </div>
+        </div>
+
+        <div class="layer-cards">
+          <label class="layer-card checked" id="cardL1">
+            <input type="checkbox" id="chkL1" checked>
+            <div class="layer-body">
+              <div class="layer-top">
+                <span>L1 · 硬信号探针（top_p + 音频模态）</span>
+                <span class="pill-subtle">极省流 ~90 tok</span>
+              </div>
+              <div class="layer-desc">文本采样参数偏移检查 + 0.5s 合成双音 WAV 音频输入识别（官方降智首选）</div>
+            </div>
+          </label>
+
+          <div class="layer-card" id="cardL2">
+            <input type="checkbox" id="chkL2">
+            <div class="layer-body">
+              <label class="layer-top clickable" for="chkL2">
+                <span>L2 · Dubias 行为指纹（lmfpd 本地算分）</span>
+                <span class="pill-subtle" id="bankStatusPill">参考库按需下载</span>
+              </label>
+              <div class="inline-subopt">
+                <span>采样轮数：</span>
+                <select class="select select-xs" id="l2RoundsSelect">
+                  <option value="1">快速 1 轮（省流看排名 ~700 tok）</option>
+                  <option value="3" selected>标准 3 轮（完整概率置信度 ~2000 tok）</option>
+                </select>
+                <button class="btn btn-xs" type="button" id="refreshBankBtn" title="手动下载或更新本地 Dubias 参考库">更新参考库</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="layer-card" id="cardL3">
+            <input type="checkbox" id="chkL3">
+            <div class="layer-body">
+              <label class="layer-top clickable" for="chkL3">
+                <span>L3 · 视觉盲测（SVG 动画 · 沙箱并排对比）</span>
+                <button class="btn btn-xs" type="button" id="togglePromptBtn">自定义提示词 ▾</button>
+              </label>
+              <div class="layer-desc">单文件 HTML/SVG 2D 动画盲测，默认长腿青蛙骑自行车，支持自由修改提示词</div>
+              <div class="prompt-editor hidden" id="promptEditor">
+                <textarea class="textarea" id="l3PromptInput" rows="3" placeholder="输入自定义 L3 视觉测试提示词…"></textarea>
+                <div class="prompt-actions">
+                  <span class="hint" id="promptStatus">修改后会在本地自动持久化保存</span>
+                  <div>
+                    <button class="btn btn-xs" type="button" id="resetPromptBtn">恢复默认</button>
+                    <button class="btn btn-xs" type="button" id="savePromptBtn">保存提示词</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="bottom-opts">
+          <label class="short-circuit">
+            <span><strong>L1 失败/降智立即停止后续层</strong>（短接省 token）</span>
+            <input type="checkbox" id="shortCircuitChk" checked>
+          </label>
+          <div class="concurrency-box">
+            <label for="concurrencySelect">并发账号数</label>
+            <select class="select select-xs" id="concurrencySelect">
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="3" selected>3</option>
+              <option value="4">4</option>
+              <option value="6">6</option>
+            </select>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Results -->
+    <section class="panel">
+      <div class="tabs">
+        <div class="tab-list">
+          <button class="tab active" type="button" data-tab="report" id="tabBtnReport">综合检测报告</button>
+          <button class="tab" type="button" data-tab="gallery" id="tabBtnGallery">L3 视觉动画对比</button>
+          <button class="tab" type="button" data-tab="history" id="tabBtnHistory">历史记录</button>
+        </div>
+        <div class="head-right">
+          <span class="panel-meta" id="runSummaryMeta">尚未运行检测</span>
+          <button class="btn btn-xs hidden" type="button" id="clearHistoryBtn">清空历史</button>
+        </div>
+      </div>
+
+      <div class="tab-panel active" id="tab-report">
+        <div class="empty-state" id="reportContainer">
+          选择左侧账号和检测层后，点击右上角「开始检测」按需发起探测。
+        </div>
+      </div>
+
+      <div class="tab-panel" id="tab-gallery">
+        <div class="empty-state" id="galleryContainer">
+          勾选 L3 并完成检测后，各账号生成的 HTML/SVG 动画会在此隔离沙箱中并排播放。
+        </div>
+      </div>
+
+      <div class="tab-panel" id="tab-history">
+        <div class="empty-state" id="historyContainer">暂无历史检测记录。</div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Fullscreen Modal for L3 preview / source -->
+  <div class="modal hidden" id="previewModal">
+    <div class="modal-backdrop" id="modalBackdrop"></div>
+    <div class="modal-card">
+      <div class="modal-head">
+        <span class="modal-title" id="modalTitle">预览</span>
+        <div class="head-right">
+          <button class="btn btn-xs" type="button" id="modalToggleCodeBtn">查看源码</button>
+          <button class="btn btn-xs" type="button" id="modalDownloadBtn">下载 HTML</button>
+          <button class="btn btn-xs" type="button" id="modalCloseBtn">关闭</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <iframe class="modal-iframe" id="modalIframe" sandbox="allow-scripts"></iframe>
+        <pre class="modal-code hidden" id="modalCode"></pre>
+      </div>
+    </div>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
