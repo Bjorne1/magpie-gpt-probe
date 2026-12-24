@@ -535,6 +535,7 @@
 
     const rows = state.history
       .map((run) => {
+        const items = run.items || [];
         const layers = [
           run.config?.layers?.l1 ? "L1" : "",
           run.config?.layers?.l2 ? "L2" : "",
@@ -542,21 +543,57 @@
         ]
           .filter(Boolean)
           .join("+");
-        const okN = (run.items || []).filter((i) => i.verdict === "ok").length;
-        const badN = (run.items || []).filter((i) => i.verdict === "degraded" || i.verdict === "mismatch").length;
-        const totalTok = (run.items || []).reduce((acc, i) => acc + (i.usage?.totalTokens || 0), 0);
+        const okN = items.filter((i) => i.verdict === "ok").length;
+        const badN = items.filter((i) => i.verdict === "degraded" || i.verdict === "mismatch").length;
+        const errN = items.filter((i) => i.verdict === "error" || i.verdict === "warn").length;
+        const totalTok = items.reduce((acc, i) => acc + (i.usage?.totalTokens || 0), 0);
+
+        const providerCounts = new Map();
+        for (const it of items) {
+          providerCounts.set(it.provider, (providerCounts.get(it.provider) || 0) + 1);
+        }
+        const MAX_PROVIDERS = 5;
+        const shownItems = items.slice(0, MAX_PROVIDERS);
+        const overflow = items.length - shownItems.length;
+        const providerTags = shownItems
+          .map((it) => {
+            const multiSame = (providerCounts.get(it.provider) || 0) > 1;
+            const text = multiSame ? `${it.provider}/${it.label}` : it.provider;
+            const dotCls =
+              it.verdict === "ok"
+                ? "dot-ok"
+                : it.verdict === "degraded" || it.verdict === "error"
+                ? "dot-bad"
+                : it.verdict === "mismatch" || it.verdict === "warn"
+                ? "dot-warn"
+                : "dot-skip";
+            const tip = `${it.provider} / ${it.label} · ${it.verdictLabel || it.status}`;
+            return `<span class="hist-provider-tag" title="${esc(tip)}"><span class="dot ${dotCls}"></span>${esc(text)}</span>`;
+          })
+          .join("");
+        const overflowTag =
+          overflow > 0
+            ? `<span class="hist-provider-tag hist-more" title="${esc(
+                items
+                  .slice(MAX_PROVIDERS)
+                  .map((it) => `${it.provider}/${it.label}`)
+                  .join(", ")
+              )}">+${overflow}</span>`
+            : "";
+
         return `
           <tr class="hist-row" data-run-id="${esc(run.id)}">
-            <td class="mono">${esc(new Date(run.createdAt).toLocaleString())}</td>
-            <td class="mono">${esc(run.config?.model || "")}</td>
-            <td>${esc(layers)}</td>
-            <td>${(run.items || []).length} 账号</td>
-            <td>
+            <td class="mono col-nowrap">${esc(new Date(run.createdAt).toLocaleString())}</td>
+            <td class="col-providers"><div class="hist-providers">${providerTags}${overflowTag}</div></td>
+            <td class="mono col-nowrap">${esc(run.config?.model || "")}</td>
+            <td class="col-nowrap">${esc(layers)}</td>
+            <td class="col-nowrap">
               ${okN ? `<span class="badge b-ok">正常 ${okN}</span> ` : ""}
-              ${badN ? `<span class="badge b-bad">异常 ${badN}</span>` : ""}
-              ${!okN && !badN ? `<span class="badge b-skip">${esc(run.status)}</span>` : ""}
+              ${badN ? `<span class="badge b-bad">异常 ${badN}</span> ` : ""}
+              ${errN ? `<span class="badge b-warn">失败/待定 ${errN}</span>` : ""}
+              ${!okN && !badN && !errN ? `<span class="badge b-skip">${esc(run.status)}</span>` : ""}
             </td>
-            <td class="mono">${totalTok.toLocaleString()}</td>
+            <td class="mono col-nowrap col-right">${totalTok.toLocaleString()}</td>
           </tr>
         `;
       })
@@ -565,7 +602,14 @@
     el.historyContainer.innerHTML = `
       <table class="hist-table">
         <thead>
-          <tr><th>时间</th><th>模型</th><th>检测层</th><th>账号数</th><th>结果概览</th><th>总 Token</th></tr>
+          <tr>
+            <th class="col-nowrap">时间</th>
+            <th>服务商</th>
+            <th class="col-nowrap">模型</th>
+            <th class="col-nowrap">检测层</th>
+            <th class="col-nowrap">结果概览</th>
+            <th class="col-nowrap col-right">总 Token</th>
+          </tr>
         </thead>
         <tbody>${rows}</tbody>
       </table>

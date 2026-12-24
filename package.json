@@ -1,6 +1,6 @@
 {
   "name": "magpie-gpt-probe",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Magpie plugin to detect GPT model downgrade via L1 top_p/audio probe, L2 Dubias behavioral fingerprint, and L3 customizable SVG animation benchmark.",
   "type": "module",
   "main": "./index.mjs",
