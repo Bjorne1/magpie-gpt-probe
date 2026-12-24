@@ -27,6 +27,7 @@
     accounts: [],
     selectedPins: new Set(),
     filterOn: true,
+    filterMatchModel: true,
     filterGpt: true,
     search: "",
     defaultL3Prompt: BUILTIN_DEFAULT_L3_PROMPT,
@@ -51,6 +52,7 @@
     refreshAcctBtn: $("refreshAcctBtn"),
     searchInput: $("searchInput"),
     filterOnBtn: $("filterOnBtn"),
+    filterMatchModelBtn: $("filterMatchModelBtn"),
     filterGptBtn: $("filterGptBtn"),
     accountList: $("accountList"),
     modelInput: $("modelInput"),
@@ -159,11 +161,23 @@
     }
   }
 
+  function accountHasTargetModel(account, targetModel) {
+    const target = String(targetModel || "").trim().toLowerCase();
+    if (!target) return true;
+    const bare = target.replace(/^[^/]+\//, "");
+    return (account.models || []).some((m) => {
+      const lm = String(m).toLowerCase();
+      return lm === target || lm === bare;
+    });
+  }
+
   function getVisibleAccounts() {
     const q = state.search.trim().toLowerCase();
+    const targetModel = el.modelInput.value.trim();
     return state.accounts.filter((a) => {
       if (state.filterOn && !a.on) return false;
       if (state.filterGpt && !a.gptRelated) return false;
+      if (state.filterMatchModel && !accountHasTargetModel(a, targetModel)) return false;
       if (q) {
         const hay = `${a.provider} ${a.providerName} ${a.label} ${a.pin} ${a.models.join(" ")}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -175,9 +189,11 @@
   function renderModelOptions() {
     const set = new Set(["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra"]);
     for (const a of state.accounts) {
+      if (state.filterOn && !a.on) continue;
       for (const m of a.gptModels || []) set.add(m);
     }
-    el.modelOptions.innerHTML = [...set].map((m) => `<option value="${esc(m)}"></option>`).join("");
+    const sorted = [...set].sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+    el.modelOptions.innerHTML = sorted.map((m) => `<option value="${esc(m)}"></option>`).join("");
   }
 
   function renderAccounts() {
@@ -185,7 +201,7 @@
     updateSelectionCounts(visible.length);
 
     if (visible.length === 0) {
-      el.accountList.innerHTML = `<div class="empty-state">当前筛选条件下没有账号，可取消「仅已启用」或「GPT 相关」查看全部。</div>`;
+      el.accountList.innerHTML = `<div class="empty-state">当前筛选条件下没有包含「${esc(el.modelInput.value.trim() || "目标模型")}」的账号，可切换目标模型或取消「含目标模型」查看其他账号。</div>`;
       return;
     }
 
@@ -719,6 +735,13 @@
   el.filterOnBtn.addEventListener("click", () => {
     state.filterOn = !state.filterOn;
     el.filterOnBtn.classList.toggle("on", state.filterOn);
+    renderModelOptions();
+    renderAccounts();
+  });
+
+  el.filterMatchModelBtn.addEventListener("click", () => {
+    state.filterMatchModel = !state.filterMatchModel;
+    el.filterMatchModelBtn.classList.toggle("on", state.filterMatchModel);
     renderAccounts();
   });
 

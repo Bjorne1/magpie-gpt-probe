@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isGptRelatedAccount, isStandardGptModel } from "../src/gateway.mjs";
 import { evaluateL1Verdict } from "../src/l1-probe.mjs";
 import { extractHtmlArtifact, inspectHtmlArtifact } from "../src/l3-visual.mjs";
 import { createProbeRunner } from "../src/runner.mjs";
@@ -23,6 +24,23 @@ afterAll(() => {
       rmSync(dir, { recursive: true, force: true });
     } catch {}
   }
+});
+
+describe("GPT model and account filtering", () => {
+  test("accepts standard GPT/Codex/o-series models and rejects non-GPT or format aliases", () => {
+    expect(isStandardGptModel("gpt-6.3-astra")).toBe(true);
+    expect(isStandardGptModel("gpt-5-codex")).toBe(true);
+    expect(isStandardGptModel("o3-mini")).toBe(true);
+    expect(isStandardGptModel("gpt-6-astra-cc-format")).toBe(false);
+    expect(isStandardGptModel("deepseek-v4.1-flash")).toBe(false);
+    expect(isStandardGptModel("claude-opus-4-7")).toBe(false);
+  });
+
+  test("excludes accounts with empty models or non-GPT models regardless of provider name", () => {
+    expect(isGptRelatedAccount({ provider: "agent-gpt", models: [] })).toBe(false);
+    expect(isGptRelatedAccount({ provider: "any", models: ["deepseek-v4", "claude-opus-4-7"] })).toBe(false);
+    expect(isGptRelatedAccount({ provider: "jws-0-05", models: ["gpt-6.3-astra"] })).toBe(true);
+  });
 });
 
 describe("WAV probe generator", () => {

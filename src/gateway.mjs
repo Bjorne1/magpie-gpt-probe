@@ -3,6 +3,13 @@
  */
 
 const OFFICIAL_PROVIDERS = new Set(["codex", "openai", "chatgpt"]);
+const GPT_MODEL_RE = /^(gpt-\d[\w.-]*|o[134](?:-[\w.-]+)?|codex(?:-[\w.-]+)?)$/i;
+
+export function isStandardGptModel(modelId) {
+  const m = String(modelId || "").trim().replace(/^[^/]+\//, "");
+  if (!m || /-(cc|claude)-format$/i.test(m)) return false;
+  return GPT_MODEL_RE.test(m);
+}
 
 export function buildGatewayHeaders({ apiKey = "", pin = "", acceptSse = false } = {}) {
   const headers = {
@@ -38,18 +45,8 @@ export function isOfficialAccount(account) {
 }
 
 export function isGptRelatedAccount(account) {
-  const p = String(account.provider || "").toLowerCase();
-  const models = Array.isArray(account.models) ? account.models : [];
-  if (
-    p.includes("gpt") ||
-    p.includes("codex") ||
-    p.includes("openai") ||
-    p === "any" ||
-    p.startsWith("jws-0-")
-  ) {
-    return true;
-  }
-  return models.some((m) => /gpt|codex|astra|sol|o1|o3|o4/i.test(m));
+  const models = Array.isArray(account?.models) ? account.models : [];
+  return models.some(isStandardGptModel);
 }
 
 export async function fetchMagpieAccounts({ gatewayUrl, apiKey = "", signal } = {}) {
@@ -67,7 +64,7 @@ export async function fetchMagpieAccounts({ gatewayUrl, apiKey = "", signal } = 
 
   return rows.map((row) => {
     const models = Array.isArray(row.models) ? row.models : [];
-    const gptModels = models.filter((m) => /gpt|codex|astra|sol|o1|o3|o4/i.test(m));
+    const gptModels = models.filter(isStandardGptModel);
     return {
       provider: String(row.provider || ""),
       providerName: String(row.providerName || row.provider || ""),
@@ -77,7 +74,7 @@ export async function fetchMagpieAccounts({ gatewayUrl, apiKey = "", signal } = 
       label: String(row.label || row.id || ""),
       on: Boolean(row.on),
       official: isOfficialAccount(row),
-      gptRelated: isGptRelatedAccount(row),
+      gptRelated: gptModels.length > 0,
       models,
       gptModels,
     };
