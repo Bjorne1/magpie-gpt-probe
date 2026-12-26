@@ -288,7 +288,7 @@ export function createProbeRunner({
   function getRun(runId) {
     const entry = activeRuns.get(runId);
     if (entry) return entry.run;
-    return storage?.getHistory().find((r) => r.id === runId) || null;
+    return storage?.getRunById?.(runId) || storage?.getHistory().find((r) => r.id === runId) || null;
   }
 
   function subscribe(runId, listener) {

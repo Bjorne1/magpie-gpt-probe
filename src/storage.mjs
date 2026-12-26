@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import {
   DEFAULT_L12_EFFORT,
@@ -7,8 +15,8 @@ import {
   DEFAULT_MODEL,
 } from "./config.mjs";
 
-const MAX_HISTORY_RUNS = 30;
 const MAX_STORED_HTML_BYTES = 180_000;
+const SAFE_RUN_ID_RE = /^[a-zA-Z0-9_-]+$/;
 
 function ensureDir(dir) {
   if (!existsSync(dir)) {
@@ -26,15 +34,105 @@ function readJsonSafe(filePath, fallback) {
 }
 
 function writeJsonAtomic(filePath, data) {
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
   writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: "utf8", mode: 0o600 });
   renameSync(tmp, filePath);
+}
+
+function normalizeModelKey(model) {
+  return String(model || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^[^/]+\//, "");
+}
+
+function isSafeRunId(runId) {
+  return typeof runId === "string" && SAFE_RUN_ID_RE.test(runId);
+}
+
+function compactRunForDisk(run) {
+  return {
+    ...run,
+    items: (run.items || []).map((item) => {
+      const clone = { ...item };
+      if (clone.l3 && typeof clone.l3.html === "string" && clone.l3.html.length > MAX_STORED_HTML_BYTES) {
+        clone.l3 = {
+          ...clone.l3,
+          html: clone.l3.html.slice(0, MAX_STORED_HTML_BYTES),
+          htmlTruncatedForStorage: true,
+        };
+      }
+      return clone;
+    }),
+  };
+}
+
+function buildLayerIndexSummary(layerObj, layer) {
+  if (!layerObj || typeof layerObj !== "object") return null;
+  const base = {
+    status: layerObj.status || "error",
+    protocol: layerObj.protocol || null,
+    elapsedMs: Number(layerObj.elapsedMs || 0),
+    usage: layerObj.usage || null,
+  };
+  if (layer === "l2") {
+    base.rounds = layerObj.rounds ?? null;
+    base.validSamples = layerObj.validSamples ?? null;
+    if (Array.isArray(layerObj.samples)) {
+      base.samples = layerObj.samples.map((s) => ({
+        usage: s?.usage || null,
+      }));
+    }
+  }
+  return base;
+}
+
+export function buildRunIndexEntry(run) {
+  const cfg = run?.config || {};
+  return {
+    id: run.id,
+    createdAt: run.createdAt,
+    finishedAt: run.finishedAt || null,
+    status: run.status || "done",
+    config: {
+      model: cfg.model || "",
+      protocol: cfg.protocol || "responses",
+      l12Effort: cfg.l12Effort || DEFAULT_L12_EFFORT,
+      l3Effort: cfg.l3Effort || DEFAULT_L3_EFFORT,
+      l2Rounds: cfg.l2Rounds ?? 3,
+      shortCircuitOnL1Fail: cfg.shortCircuitOnL1Fail !== false,
+      layers: {
+        l1: Boolean(cfg.layers?.l1),
+        l2: Boolean(cfg.layers?.l2),
+        l3: Boolean(cfg.layers?.l3),
+      },
+    },
+    items: (run.items || []).map((item) => ({
+      pin: item.pin,
+      provider: item.provider,
+      providerName: item.providerName || item.provider,
+      label: item.label || item.pin,
+      official: Boolean(item.official),
+      kind: item.kind || "key",
+      status: item.status || "done",
+      verdict: item.verdict || null,
+      verdictLabel: item.verdictLabel || "",
+      shortCircuited: Boolean(item.shortCircuited),
+      usage: item.usage || null,
+      elapsedMs: Number(item.elapsedMs || 0),
+      l1: buildLayerIndexSummary(item.l1, "l1"),
+      l2: buildLayerIndexSummary(item.l2, "l2"),
+      l3: buildLayerIndexSummary(item.l3, "l3"),
+    })),
+  };
 }
 
 export function createStorage(dataDir) {
   ensureDir(dataDir);
   const settingsPath = join(dataDir, "settings.json");
-  const historyPath = join(dataDir, "history.json");
+  const legacyHistoryPath = join(dataDir, "history.json");
+  const historyIndexPath = join(dataDir, "history-index.json");
+  const runsDir = join(dataDir, "runs");
 
   const defaultSettings = {
     model: DEFAULT_MODEL,
@@ -48,7 +146,31 @@ export function createStorage(dataDir) {
   };
 
   let settingsCache = null;
-  let historyCache = null;
+  let historyIndexCache = null;
+
+  function runFilePath(runId) {
+    return join(runsDir, `${runId}.json`);
+  }
+
+  function migrateLegacyHistoryIfNeeded() {
+    if (existsSync(historyIndexPath)) return;
+    if (!existsSync(legacyHistoryPath)) return;
+    const legacy = readJsonSafe(legacyHistoryPath, []);
+    if (!Array.isArray(legacy) || legacy.length === 0) {
+      writeJsonAtomic(historyIndexPath, []);
+      return;
+    }
+    ensureDir(runsDir);
+    const index = [];
+    for (const rawRun of legacy) {
+      if (!rawRun || !isSafeRunId(rawRun.id)) continue;
+      const compact = compactRunForDisk(rawRun);
+      writeJsonAtomic(runFilePath(compact.id), compact);
+      index.push(buildRunIndexEntry(compact));
+    }
+    index.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+    writeJsonAtomic(historyIndexPath, index);
+  }
 
   function getSettings() {
     if (!settingsCache) {
@@ -87,52 +209,139 @@ export function createStorage(dataDir) {
     return { ...next };
   }
 
-  function getHistory() {
-    if (!historyCache) {
-      const list = readJsonSafe(historyPath, []);
-      historyCache = Array.isArray(list) ? list : [];
+  function getHistoryIndex() {
+    if (!historyIndexCache) {
+      migrateLegacyHistoryIfNeeded();
+      const list = readJsonSafe(historyIndexPath, []);
+      historyIndexCache = Array.isArray(list) ? list : [];
     }
-    return historyCache;
+    return historyIndexCache;
   }
 
-  function compactRunForDisk(run) {
+  function getHistory() {
+    return getHistoryIndex();
+  }
+
+  function getRunById(runId) {
+    if (!isSafeRunId(runId)) return null;
+    const fp = runFilePath(runId);
+    const full = readJsonSafe(fp, null);
+    if (full) return full;
+    return getHistoryIndex().find((r) => r.id === runId) || null;
+  }
+
+  function getHistoryContextByModel(model) {
+    const key = normalizeModelKey(model);
+    if (!key) return [];
+    return getHistoryIndex().filter((r) => normalizeModelKey(r.config?.model) === key);
+  }
+
+  function listHistory({ page = 1, pageSize = 20, query = "", model = "", layer = "" } = {}) {
+    const all = getHistoryIndex();
+    const q = String(query || "").trim().toLowerCase();
+    const modelFilter = String(model || "").trim().toLowerCase();
+    const layerFilter = ["l1", "l2", "l3"].includes(String(layer || "").toLowerCase())
+      ? String(layer).toLowerCase()
+      : "";
+
+    const modelSet = new Set();
+    for (const r of all) {
+      if (r.config?.model) modelSet.add(r.config.model);
+    }
+    const models = [...modelSet].sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+
+    const filtered = all.filter((run) => {
+      if (modelFilter && String(run.config?.model || "").toLowerCase() !== modelFilter) {
+        return false;
+      }
+      if (layerFilter && !run.config?.layers?.[layerFilter]) {
+        return false;
+      }
+      if (q) {
+        const providersText = (run.items || [])
+          .map((it) => `${it.provider} ${it.label} ${it.pin} ${it.verdictLabel || ""}`)
+          .join(" ");
+        const hay = `${run.config?.model || ""} ${providersText} ${run.id}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const safePageSize = Math.max(1, Math.min(100, Number.parseInt(pageSize, 10) || 20));
+    const total = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(total / safePageSize));
+    const safePage = Math.max(1, Math.min(totalPages, Number.parseInt(page, 10) || 1));
+    const start = (safePage - 1) * safePageSize;
+    const items = filtered.slice(start, start + safePageSize);
+
     return {
-      ...run,
-      items: (run.items || []).map((item) => {
-        const clone = { ...item };
-        if (clone.l3 && typeof clone.l3.html === "string" && clone.l3.html.length > MAX_STORED_HTML_BYTES) {
-          clone.l3 = {
-            ...clone.l3,
-            html: clone.l3.html.slice(0, MAX_STORED_HTML_BYTES),
-            htmlTruncatedForStorage: true,
-          };
-        }
-        return clone;
-      }),
+      items,
+      total,
+      totalAll: all.length,
+      page: safePage,
+      pageSize: safePageSize,
+      totalPages,
+      models,
     };
   }
 
   function appendRun(run) {
-    const list = getHistory();
+    if (!run || !isSafeRunId(run.id)) {
+      throw new Error("Invalid run id");
+    }
+    const list = getHistoryIndex();
     const compact = compactRunForDisk(run);
-    const idx = list.findIndex((r) => r.id === compact.id);
-    if (idx >= 0) {
-      list[idx] = compact;
-    } else {
-      list.unshift(compact);
-    }
-    if (list.length > MAX_HISTORY_RUNS) {
-      list.length = MAX_HISTORY_RUNS;
-    }
-    historyCache = list;
+    const summary = buildRunIndexEntry(compact);
+
     ensureDir(dataDir);
-    writeJsonAtomic(historyPath, list);
+    ensureDir(runsDir);
+    writeJsonAtomic(runFilePath(compact.id), compact);
+
+    const idx = list.findIndex((r) => r.id === summary.id);
+    if (idx >= 0) {
+      list[idx] = summary;
+    } else {
+      list.unshift(summary);
+    }
+    historyIndexCache = list;
+    writeJsonAtomic(historyIndexPath, list);
+  }
+
+  function deleteRun(runId) {
+    if (!isSafeRunId(runId)) return false;
+    const list = getHistoryIndex();
+    const idx = list.findIndex((r) => r.id === runId);
+    let removed = false;
+    if (idx >= 0) {
+      list.splice(idx, 1);
+      historyIndexCache = list;
+      ensureDir(dataDir);
+      writeJsonAtomic(historyIndexPath, list);
+      removed = true;
+    }
+    const fp = runFilePath(runId);
+    if (existsSync(fp)) {
+      try {
+        unlinkSync(fp);
+        removed = true;
+      } catch {}
+    }
+    return removed;
   }
 
   function clearHistory() {
-    historyCache = [];
+    historyIndexCache = [];
     ensureDir(dataDir);
-    writeJsonAtomic(historyPath, []);
+    writeJsonAtomic(historyIndexPath, []);
+    if (existsSync(runsDir)) {
+      for (const name of readdirSync(runsDir)) {
+        if (name.endsWith(".json")) {
+          try {
+            unlinkSync(join(runsDir, name));
+          } catch {}
+        }
+      }
+    }
   }
 
   return {
@@ -141,7 +350,12 @@ export function createStorage(dataDir) {
     getSettings,
     saveSettings,
     getHistory,
+    getHistoryIndex,
+    getRunById,
+    getHistoryContextByModel,
+    listHistory,
     appendRun,
+    deleteRun,
     clearHistory,
   };
 }

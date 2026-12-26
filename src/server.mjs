@@ -185,6 +185,12 @@ export async function startProbeServer({
         } catch (err) {
           gatewayError = String(err?.message || err);
         }
+        const historyPage = storage.listHistory({ page: 1, pageSize: 20 });
+        const latestSummary = historyPage.items[0] || null;
+        const latestRun = latestSummary ? storage.getRunById(latestSummary.id) : null;
+        const historyContext = latestRun?.config?.model
+          ? storage.getHistoryContextByModel(latestRun.config.model)
+          : [];
         sendJson(req, res, 200, {
           gatewayUrl,
           gatewayError,
@@ -195,7 +201,10 @@ export async function startProbeServer({
             efforts: REASONING_EFFORTS,
           },
           bank: getBankStatus(dataDir),
-          history: storage.getHistory(),
+          latestRun,
+          historyPage,
+          historyContext,
+          history: historyPage.items,
         });
         return;
       }
@@ -233,8 +242,46 @@ export async function startProbeServer({
       }
 
       if (method === "GET" && pathname === "/api/history") {
-        sendJson(req, res, 200, { history: storage.getHistory() });
+        const result = storage.listHistory({
+          page: url.searchParams.get("page") || 1,
+          pageSize: url.searchParams.get("pageSize") || 20,
+          query: url.searchParams.get("q") || "",
+          model: url.searchParams.get("model") || "",
+          layer: url.searchParams.get("layer") || "",
+        });
+        sendJson(req, res, 200, { ...result, history: result.items });
         return;
+      }
+
+      if (method === "GET" && pathname === "/api/history/context") {
+        const model = url.searchParams.get("model") || "";
+        sendJson(req, res, 200, {
+          model,
+          items: storage.getHistoryContextByModel(model),
+        });
+        return;
+      }
+
+      const historyItemMatch = pathname.match(/^\/api\/history\/([a-zA-Z0-9_-]+)$/);
+      if (historyItemMatch) {
+        const [, runId] = historyItemMatch;
+        if (method === "GET") {
+          const run = runner.getRun(runId) || storage.getRunById(runId);
+          if (!run) {
+            sendJson(req, res, 404, { error: "History run not found" });
+            return;
+          }
+          const historyContext = run.config?.model
+            ? storage.getHistoryContextByModel(run.config.model)
+            : [];
+          sendJson(req, res, 200, { run, historyContext });
+          return;
+        }
+        if (method === "DELETE") {
+          const deleted = storage.deleteRun(runId);
+          sendJson(req, res, 200, { ok: true, deleted });
+          return;
+        }
       }
 
       if (method === "DELETE" && pathname === "/api/history") {

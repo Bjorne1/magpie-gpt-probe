@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -318,6 +318,29 @@ describe("HTTP server + mock Magpie gateway integration", () => {
       expect(finalRes.run.items[0].l1.topP).toBe(1.0);
       expect(finalRes.run.items[0].l3.stats.hasSvg).toBe(true);
       expect(finalRes.run.items[0].l3.stats.hasAnimation).toBe(true);
+
+      // Verify paginated history API, detail endpoint, context endpoint, and single-item delete
+      const histPage = await fetch(`${srv.url}/api/history?page=1&pageSize=10&layer=l3`).then((r) => r.json());
+      expect(histPage.total).toBe(1);
+      expect(histPage.items.length).toBe(1);
+      expect(histPage.items[0].items[0].l3.html).toBeUndefined();
+
+      const detailRes = await fetch(`${srv.url}/api/history/${started.runId}`).then((r) => r.json());
+      expect(detailRes.run.id).toBe(started.runId);
+      expect(detailRes.run.items[0].l3.html).toContain("<svg");
+      expect(detailRes.historyContext.length).toBe(1);
+
+      const ctxRes = await fetch(`${srv.url}/api/history/context?model=gpt-6.3-astra`).then((r) => r.json());
+      expect(ctxRes.items.length).toBe(1);
+
+      const delRes = await fetch(`${srv.url}/api/history/${started.runId}`, { method: "DELETE" }).then((r) =>
+        r.json()
+      );
+      expect(delRes.ok).toBe(true);
+      expect(delRes.deleted).toBe(true);
+
+      const histAfterDel = await fetch(`${srv.url}/api/history?page=1&pageSize=10`).then((r) => r.json());
+      expect(histAfterDel.total).toBe(0);
     } finally {
       srv.close();
       mockGateway.close();
@@ -560,5 +583,124 @@ describe("Token & latency comparative analysis", () => {
     });
     expect(single.single).toBe(true);
     expect(single.display).toBe("13,800");
+  });
+});
+
+describe("Storage split index/details, pagination, and legacy migration", () => {
+  test("retains more than 30 runs, strips heavy payloads from index, paginates/filters, and deletes single runs", () => {
+    const dir = makeTempDir();
+    const storage = createStorage(dir);
+
+    for (let i = 1; i <= 45; i++) {
+      const model = i % 2 === 0 ? "gpt-6.3-astra" : "gpt-6.2-sol";
+      const isOfficial = i === 40;
+      storage.appendRun({
+        id: `run_${String(i).padStart(3, "0")}`,
+        createdAt: new Date(Date.UTC(2026, 11, 1, 0, i)).toISOString(),
+        status: "done",
+        config: {
+          model,
+          protocol: "responses",
+          l12Effort: "low",
+          l3Effort: "medium",
+          layers: { l1: true, l2: i % 3 === 0, l3: i % 5 === 0 },
+        },
+        items: [
+          {
+            pin: isOfficial ? "codex/main" : `vendor-${i}/k1`,
+            provider: isOfficial ? "codex" : `vendor-${i}`,
+            label: isOfficial ? "main" : "k1",
+            official: isOfficial,
+            status: "done",
+            verdict: "ok",
+            verdictLabel: "正常",
+            usage: { inputTokens: 100, outputTokens: 50, cachedTokens: 0, reasoningTokens: 0, totalTokens: 150 },
+            elapsedMs: 500,
+            l1: {
+              status: "ok",
+              protocol: "responses",
+              elapsedMs: 500,
+              usage: { inputTokens: 100, outputTokens: 50, cachedTokens: 0, reasoningTokens: 0, totalTokens: 150 },
+              text: { ok: true, reply: "OK_LONG_TEXT" },
+              audio: { ok: true, reply: "Two electronic beeps" },
+            },
+            l2: i % 3 === 0 ? { status: "ok", protocol: "responses", rounds: 3, elapsedMs: 1200 } : { status: "disabled" },
+            l3: i % 5 === 0 ? { status: "ok", protocol: "responses", elapsedMs: 3000, html: "<html><svg></svg></html>" } : { status: "disabled" },
+          },
+        ],
+      });
+    }
+
+    // All 45 runs must be retained (no 30-run truncation)
+    const p1 = storage.listHistory({ page: 1, pageSize: 20 });
+    expect(p1.total).toBe(45);
+    expect(p1.totalAll).toBe(45);
+    expect(p1.totalPages).toBe(3);
+    expect(p1.items.length).toBe(20);
+    expect(p1.items[0].id).toBe("run_045");
+
+    // Index omits heavy HTML and raw text replies, while detail preserves them
+    expect(p1.items[0].items[0].l3.html).toBeUndefined();
+    expect(p1.items[0].items[0].l1.text).toBeUndefined();
+    const full45 = storage.getRunById("run_045");
+    expect(full45.items[0].l3.html).toBe("<html><svg></svg></html>");
+    expect(full45.items[0].l1.audio.reply).toBe("Two electronic beeps");
+
+    // Page 3 has remaining 5 items
+    const p3 = storage.listHistory({ page: 3, pageSize: 20 });
+    expect(p3.items.length).toBe(5);
+    expect(p3.items[4].id).toBe("run_001");
+
+    // Filtering by model, layer, and query
+    const filtered = storage.listHistory({ model: "gpt-6.3-astra", layer: "l3", query: "codex" });
+    expect(filtered.total).toBe(1);
+    expect(filtered.items[0].id).toBe("run_040");
+
+    // Model context lookup works for TokenAnalysis baseline matching across all runs
+    const ctx = storage.getHistoryContextByModel("gpt-6.3-astra");
+    expect(ctx.length).toBe(22);
+    expect(ctx.some((r) => r.id === "run_040")).toBe(true);
+
+    // Single run deletion
+    expect(storage.deleteRun("run_045")).toBe(true);
+    expect(storage.getRunById("run_045")).toBeNull();
+    expect(storage.listHistory({ page: 1, pageSize: 20 }).totalAll).toBe(44);
+  });
+
+  test("migrates legacy history.json into history-index.json and runs/*.json", () => {
+    const dir = makeTempDir();
+    writeFileSync(
+      join(dir, "history.json"),
+      JSON.stringify([
+        {
+          id: "legacy_001",
+          createdAt: "2026-12-20T00:00:00.000Z",
+          status: "done",
+          config: { model: "gpt-6.3-astra", protocol: "responses", layers: { l1: true, l2: false, l3: true } },
+          items: [
+            {
+              pin: "codex/1",
+              provider: "codex",
+              label: "1",
+              official: true,
+              verdict: "ok",
+              verdictLabel: "正常",
+              l1: { status: "ok", protocol: "responses", text: { ok: true, reply: "OK" } },
+              l3: { status: "ok", protocol: "responses", html: "<html><svg/></html>" },
+            },
+          ],
+        },
+      ]),
+      "utf8"
+    );
+
+    const storage = createStorage(dir);
+    const page = storage.listHistory({ page: 1, pageSize: 10 });
+    expect(page.total).toBe(1);
+    expect(page.items[0].id).toBe("legacy_001");
+    expect(page.items[0].items[0].l3.html).toBeUndefined();
+
+    const full = storage.getRunById("legacy_001");
+    expect(full.items[0].l3.html).toBe("<html><svg/></html>");
   });
 });

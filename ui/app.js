@@ -32,7 +32,21 @@
     search: "",
     defaultL3Prompt: BUILTIN_DEFAULT_L3_PROMPT,
     currentRun: null,
-    history: [],
+    historyContext: [],
+    historyPage: {
+      items: [],
+      total: 0,
+      totalAll: 0,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      models: [],
+    },
+    historyFilter: {
+      query: "",
+      model: "",
+      layer: "",
+    },
     eventSource: null,
     activeTab: "report",
     analysisLayer: null,
@@ -83,11 +97,20 @@
     runSummaryMeta: $("runSummaryMeta"),
     clearHistoryBtn: $("clearHistoryBtn"),
     tabBtnReport: $("tabBtnReport"),
+    tabBtnL1: $("tabBtnL1"),
+    tabBtnL2: $("tabBtnL2"),
     tabBtnGallery: $("tabBtnGallery"),
     tabBtnHistory: $("tabBtnHistory"),
     reportContainer: $("reportContainer"),
+    l1Container: $("l1Container"),
+    l2Container: $("l2Container"),
     galleryContainer: $("galleryContainer"),
     historyContainer: $("historyContainer"),
+    histSearchInput: $("histSearchInput"),
+    histModelFilter: $("histModelFilter"),
+    histLayerFilter: $("histLayerFilter"),
+    histPageSizeSelect: $("histPageSizeSelect"),
+    historyPagination: $("historyPagination"),
     previewModal: $("previewModal"),
     modalBackdrop: $("modalBackdrop"),
     modalTitle: $("modalTitle"),
@@ -306,7 +329,26 @@
     document.querySelectorAll(".tab-panel").forEach((p) => {
       p.classList.toggle("active", p.id === `tab-${name}`);
     });
-    el.clearHistoryBtn.classList.toggle("hidden", name !== "history" || state.history.length === 0);
+    el.clearHistoryBtn.classList.toggle(
+      "hidden",
+      name !== "history" || (state.historyPage?.totalAll || 0) === 0
+    );
+  }
+
+  function focusPinInTab(tabName, pin) {
+    switchTab(tabName);
+    if (!pin) return;
+    const panel = document.getElementById(`tab-${tabName}`);
+    if (!panel) return;
+    requestAnimationFrame(() => {
+      const target = panel.querySelector(`[data-detail-pin="${CSS.escape(pin)}"]`);
+      if (!target) return;
+      target.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      target.classList.remove("detail-focus");
+      void target.offsetWidth;
+      target.classList.add("detail-focus");
+      setTimeout(() => target.classList.remove("detail-focus"), 1800);
+    });
   }
 
   function verdictBadgeClass(v) {
@@ -374,7 +416,7 @@
     return `<div class="stage-tok"><span>${parts.join(" · ")}</span>${renderFlagBadges(flags)}</div>`;
   }
 
-  function renderStageL1(l1, diag) {
+  function renderStageL1(l1, pin, diag) {
     if (!l1) return `<div class="stage-box"><div class="stage-title"><span>L1 硬探针</span><span class="badge b-skip">等待中</span></div><div class="stage-detail">等待执行…</div></div>`;
     if (l1.status === "disabled") return `<div class="stage-box"><div class="stage-title"><span>L1 硬探针</span><span class="badge b-skip">未勾选</span></div><div class="stage-detail">—</div></div>`;
 
@@ -401,14 +443,15 @@
         </div>
         <div class="stage-detail">
           top_p: ${topPText}${l1.serviceTier ? ` · tier: ${esc(l1.serviceTier)}` : ""}<br>
-          ${audioLine}
+          ${audioLine}<br>
+          <button class="btn btn-xs" type="button" data-open-layer="l1" data-pin="${esc(pin)}" style="margin-top:4px">查看 L1 明细 →</button>
         </div>
         ${renderStageTokenFooter(diag?.metrics, diag?.flags)}
       </div>
     `;
   }
 
-  function renderStageL2(l2, diag) {
+  function renderStageL2(l2, pin, diag) {
     if (!l2) return `<div class="stage-box"><div class="stage-title"><span>L2 行为指纹</span><span class="badge b-skip">等待中</span></div><div class="stage-detail">等待执行…</div></div>`;
     if (l2.status === "disabled") return `<div class="stage-box"><div class="stage-title"><span>L2 行为指纹</span><span class="badge b-skip">未勾选</span></div><div class="stage-detail">—</div></div>`;
     if (l2.status === "skipped") {
@@ -438,7 +481,8 @@
           <span class="badge ${verdictBadgeClass(l2.status)}">${badgeText}</span>
         </div>
         <div class="stage-detail">
-          ${topList || esc(l2.summary || l2.error || "无排名")}
+          ${topList || esc(l2.summary || l2.error || "无排名")}<br>
+          <button class="btn btn-xs" type="button" data-open-layer="l2" data-pin="${esc(pin)}" style="margin-top:4px">查看 L2 明细 →</button>
         </div>
         ${renderStageTokenFooter(diag?.metrics, diag?.flags)}
       </div>
@@ -463,7 +507,7 @@
         </div>
         <div class="stage-detail">
           SVG 元素: <b>${st.svgElements || 0}</b> · 动画: <b>${st.hasAnimation ? "有" : "未检测到"}</b> · ${st.lineCount || 0} 行<br>
-          <button class="btn btn-xs" type="button" data-open-gallery="${esc(pin)}" style="margin-top:4px">查看动画对比 →</button>
+          <button class="btn btn-xs" type="button" data-open-layer="gallery" data-pin="${esc(pin)}" style="margin-top:4px">查看动画对比 →</button>
         </div>
         ${renderStageTokenFooter(diag?.metrics, diag?.flags)}
       </div>
@@ -694,7 +738,7 @@
     const diagByPinLayer = new Map();
     if (window.TokenAnalysis) {
       for (const l of enabledLayers) {
-        const comp = window.TokenAnalysis.buildLayerComparison(run, state.history, l, {
+        const comp = window.TokenAnalysis.buildLayerComparison(run, state.historyContext, l, {
           includeHistoryPeers: state.includeHistoryPeers,
         });
         comparisons[l] = comp;
@@ -735,8 +779,8 @@
               </div>
             </div>
             <div class="stage-grid">
-              ${renderStageL1(item.l1, diagByPinLayer.get(`${item.pin}::l1`))}
-              ${renderStageL2(item.l2, diagByPinLayer.get(`${item.pin}::l2`))}
+              ${renderStageL1(item.l1, item.pin, diagByPinLayer.get(`${item.pin}::l1`))}
+              ${renderStageL2(item.l2, item.pin, diagByPinLayer.get(`${item.pin}::l2`))}
               ${renderStageL3(item.l3, item.pin, diagByPinLayer.get(`${item.pin}::l3`))}
             </div>
           </div>
@@ -747,9 +791,285 @@
     el.reportContainer.innerHTML = html;
   }
 
+  function formatUsageInline(u) {
+    if (!u || !u.totalTokens) return "未返回";
+    const cache = u.cachedTokens ? `（缓存 ${u.cachedTokens.toLocaleString()}）` : "";
+    const reason = u.reasoningTokens ? ` · 思考 ${u.reasoningTokens.toLocaleString()}` : "";
+    const visOut = Math.max(0, Number(u.outputTokens || 0) - Number(u.reasoningTokens || 0));
+    return `输入 ${Number(u.inputTokens || 0).toLocaleString()}${cache}${reason} · 输出 ${visOut.toLocaleString()} · 合计 ${Number(u.totalTokens || 0).toLocaleString()}`;
+  }
+
+  function renderL1SubProbe(title, sub, status) {
+    if (!sub) {
+      return `
+        <div class="probe-subcard">
+          <div class="probe-subhead">
+            <span>${esc(title)}</span>
+            <span class="badge b-skip">未执行</span>
+          </div>
+          <div class="stage-detail">前置探针未通过或被取消，未发送此步请求。</div>
+        </div>
+      `;
+    }
+    const okBadge = status
+      ? `<span class="badge ${verdictBadgeClass(status)}">${status === "ok" ? "通过" : status === "degraded" ? "降智/异常" : "失败"}</span>`
+      : `<span class="badge ${sub.ok ? "b-ok" : "b-bad"}">${sub.ok ? "成功" : "失败"}</span>`;
+
+    const topPDetail =
+      typeof sub.topP === "number"
+        ? `${sub.topP}${
+            typeof sub.topPCreated === "number" &&
+            typeof sub.topPCompleted === "number" &&
+            sub.topPCreated !== sub.topPCompleted
+              ? ` (created ${sub.topPCreated} → completed ${sub.topPCompleted})`
+              : ""
+          }`
+        : "接口未返回";
+
+    const replyBlock = sub.error
+      ? `<pre class="reply-box is-error">${esc(sub.error)}</pre>`
+      : `<pre class="reply-box">${esc(sub.reply || "(空回复)")}</pre>`;
+
+    return `
+      <div class="probe-subcard">
+        <div class="probe-subhead">
+          <span>${esc(title)}</span>
+          ${okBadge}
+        </div>
+        <div class="kv-grid">
+          <div class="kv-item">
+            <span class="kv-label">HTTP 状态</span>
+            <span class="kv-val mono">${sub.httpStatus || "—"}</span>
+          </div>
+          <div class="kv-item">
+            <span class="kv-label">top_p</span>
+            <span class="kv-val mono">${esc(topPDetail)}</span>
+          </div>
+          <div class="kv-item">
+            <span class="kv-label">首字延迟 (TTFT)</span>
+            <span class="kv-val mono">${formatMs(sub.firstByteMs)}</span>
+          </div>
+          <div class="kv-item">
+            <span class="kv-label">总耗时</span>
+            <span class="kv-val mono">${formatMs(sub.elapsedMs)}</span>
+          </div>
+          <div class="kv-item">
+            <span class="kv-label">上游返回模型</span>
+            <span class="kv-val mono">${esc(sub.responseModel || "—")}</span>
+          </div>
+          <div class="kv-item">
+            <span class="kv-label">service_tier</span>
+            <span class="kv-val mono">${esc(sub.serviceTier || "—")}</span>
+          </div>
+        </div>
+        <div class="stage-detail">Token: <span class="mono">${esc(formatUsageInline(sub.usage))}</span></div>
+        ${replyBlock}
+      </div>
+    `;
+  }
+
+  function renderL1Details(run) {
+    const l1Items = (run?.items || []).filter((i) => i.l1 && i.l1.status !== "disabled");
+    el.tabBtnL1.textContent = `L1 硬探针明细${l1Items.length ? ` (${l1Items.length})` : ""}`;
+    el.tabBtnL1.classList.toggle("tab-empty", l1Items.length === 0);
+
+    if (l1Items.length === 0) {
+      el.l1Container.innerHTML = `<div class="empty-state">勾选 L1 并完成检测后，各账号的文本/音频双探针完整参数、首字延迟与回复原文会在此展示。</div>`;
+      return;
+    }
+
+    el.l1Container.innerHTML = `<div class="detail-list">${l1Items
+      .map((item) => {
+        const l1 = item.l1;
+        const badgeText = l1.status === "ok" ? "通过" : l1.status === "degraded" ? "疑似降智" : "失败";
+        const reasonsHtml = (l1.reasons || [])
+          .map((r) => `<span class="badge ${verdictBadgeClass(l1.status)}">${esc(r)}</span>`)
+          .join("");
+        const textStatus = l1.text?.ok ? (l1.topPStatus === "degraded" ? "degraded" : "ok") : "error";
+
+        return `
+          <div class="detail-card" data-detail-pin="${esc(item.pin)}">
+            <div class="res-head">
+              <div class="res-id">
+                <span class="badge ${verdictBadgeClass(l1.status)}">${badgeText}</span>
+                <span>${esc(item.provider)} / ${esc(item.label)}</span>
+                <span class="badge ${item.official ? "b-official" : "b-third"}">${item.official ? "官方" : "第三方"}</span>
+              </div>
+              <div class="res-metrics">
+                <span>协议 <b class="mono">${esc(l1.protocol || run.config?.protocol || "—")}</b></span>
+                <span>耗时 ${formatMs(l1.elapsedMs)}</span>
+                <span>Token: ${formatTokens(l1.usage)}</span>
+              </div>
+            </div>
+            <div class="detail-meta-bar">
+              <span>声明模型: <b class="mono">${esc(run.config?.model || "—")}</b></span>
+              <span>上游返回模型: <b class="mono">${esc(l1.responseModel || "—")}</b></span>
+              <span>top_p: <b class="mono">${typeof l1.topP === "number" ? l1.topP : esc(l1.topPStatus || "—")}</b></span>
+              <span>temperature: <b class="mono">${typeof l1.temperature === "number" ? l1.temperature : "—"}</b></span>
+              <span>service_tier: <b class="mono">${esc(l1.serviceTier || "—")}</b></span>
+            </div>
+            ${reasonsHtml ? `<div class="reason-list">${reasonsHtml}</div>` : ""}
+            <div class="probe-split">
+              ${renderL1SubProbe("① 文本采样探针 (top_p 检查)", l1.text, textStatus)}
+              ${renderL1SubProbe("② 音频模态探针 (0.5s 双音 WAV)", l1.audio, l1.audioStatus === "skipped" ? null : l1.audioStatus)}
+            </div>
+          </div>
+        `;
+      })
+      .join("")}</div>`;
+  }
+
+  function renderL2Details(run) {
+    const l2Items = (run?.items || []).filter(
+      (i) => i.l2 && i.l2.status !== "disabled" && i.l2.status !== "skipped"
+    );
+    el.tabBtnL2.textContent = `L2 指纹明细${l2Items.length ? ` (${l2Items.length})` : ""}`;
+    el.tabBtnL2.classList.toggle("tab-empty", l2Items.length === 0);
+
+    if (l2Items.length === 0) {
+      const skippedCount = (run?.items || []).filter((i) => i.l2?.status === "skipped").length;
+      el.l2Container.innerHTML = `<div class="empty-state">${
+        skippedCount > 0
+          ? `本次检测中 ${skippedCount} 个账号在 L1 阶段触发短接策略，已跳过 L2 行为指纹采样。`
+          : "勾选 L2 并完成检测后，各账号的 Top-5 候选概率分布、模型家族判定与逐轮采样明细会在此展示。"
+      }</div>`;
+      return;
+    }
+
+    el.l2Container.innerHTML = `<div class="detail-list">${l2Items
+      .map((item) => {
+        const l2 = item.l2;
+        const badgeText =
+          l2.status === "ok"
+            ? "匹配"
+            : l2.status === "mismatch"
+            ? "疑似换模"
+            : l2.status === "inconclusive"
+            ? "样本不足"
+            : "失败";
+
+        const candidates = l2.topCandidates || [];
+        const maxProb = Math.max(
+          0.01,
+          ...candidates.map((c) => (typeof c.probability === "number" ? c.probability : 0))
+        );
+        const candHtml =
+          candidates.length > 0
+            ? `<div class="cand-list">${candidates
+                .map((c, idx) => {
+                  const hasProb = typeof c.probability === "number";
+                  const pct = hasProb ? (c.probability * 100).toFixed(1) : null;
+                  const barWidth = hasProb
+                    ? Math.max(3, Math.round((c.probability / maxProb) * 100))
+                    : Math.max(10, 100 - idx * 18);
+                  return `
+                    <div class="cand-row ${idx === 0 ? "is-top1" : ""}">
+                      <div class="cand-top">
+                        <div class="cand-name">
+                          <span class="mono">#${idx + 1}</span>
+                          <span>${esc(c.displayName || c.model)}</span>
+                          ${c.family ? `<span class="pill-subtle">${esc(c.family)}</span>` : ""}
+                        </div>
+                        <div class="mono" style="color:var(--muted-fg)">
+                          ${pct !== null ? `<b style="color:var(--fg)">${pct}%</b> · ` : ""}score ${esc(c.score ?? "—")}
+                        </div>
+                      </div>
+                      <div class="cand-bar-track"><div class="cand-bar-fill" style="width:${barWidth}%"></div></div>
+                    </div>
+                  `;
+                })
+                .join("")}</div>`
+            : `<div class="stage-detail">${esc(l2.error || l2.summary || "无候选排名数据")}</div>`;
+
+        const samples = l2.samples || [];
+        const samplesHtml =
+          samples.length > 0
+            ? `<div class="sample-table-wrap"><table class="sample-table">
+                <thead>
+                  <tr>
+                    <th>轮次</th>
+                    <th>状态</th>
+                    <th class="num">有效数字</th>
+                    <th class="num">TTFT</th>
+                    <th class="num">耗时</th>
+                    <th class="num">输入 / 缓存</th>
+                    <th class="num">思考 / 输出</th>
+                    <th>返回模型 / 备注</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${samples
+                    .map((s, idx) => {
+                      const stCls = s.valid ? "b-ok" : s.state === "cancelled" ? "b-skip" : "b-bad";
+                      const u = s.usage;
+                      const inTxt = u?.totalTokens
+                        ? `${Number(u.inputTokens || 0).toLocaleString()}${u.cachedTokens ? ` / ${Number(u.cachedTokens).toLocaleString()}` : ""}`
+                        : "—";
+                      const outTxt = u?.totalTokens
+                        ? `${Number(u.reasoningTokens || 0).toLocaleString()} / ${Math.max(
+                            0,
+                            Number(u.outputTokens || 0) - Number(u.reasoningTokens || 0)
+                          ).toLocaleString()}`
+                        : "—";
+                      const note = s.error ? `⚠ ${s.error}` : s.responseModel || "—";
+                      return `
+                        <tr>
+                          <td class="mono">#${idx + 1}</td>
+                          <td><span class="badge ${stCls}">${esc(s.state || (s.valid ? "ok" : "failed"))}</span></td>
+                          <td class="num mono">${s.count ?? 0} / ${s.expected_count ?? "—"}</td>
+                          <td class="num mono">${formatMs(s.firstByteMs)}</td>
+                          <td class="num mono">${formatMs(s.elapsedMs)}</td>
+                          <td class="num mono">${esc(inTxt)}</td>
+                          <td class="num mono">${esc(outTxt)}</td>
+                          <td class="mono" style="max-width:220px;overflow:hidden;text-overflow:ellipsis" title="${esc(note)}">${esc(note)}</td>
+                        </tr>
+                      `;
+                    })
+                    .join("")}
+                </tbody>
+              </table></div>`
+            : `<div class="stage-detail">无逐轮采样记录</div>`;
+
+        return `
+          <div class="detail-card" data-detail-pin="${esc(item.pin)}">
+            <div class="res-head">
+              <div class="res-id">
+                <span class="badge ${verdictBadgeClass(l2.status)}">${badgeText}</span>
+                <span>${esc(item.provider)} / ${esc(item.label)}</span>
+                <span class="badge ${item.official ? "b-official" : "b-third"}">${item.official ? "官方" : "第三方"}</span>
+              </div>
+              <div class="res-metrics">
+                <span>有效样本 <b>${l2.validSamples ?? 0}/${l2.rounds ?? 0}</b></span>
+                <span>耗时 ${formatMs(l2.elapsedMs)}</span>
+                <span>Token: ${formatTokens(l2.usage)}</span>
+              </div>
+            </div>
+            <div class="detail-meta-bar">
+              <span>判定结论: <b>${esc(l2.summary || "—")}</b></span>
+              <span>模型家族: <b class="mono">${esc(l2.familyPrediction || "—")}</b></span>
+              <span>决策状态: <b class="mono">${esc(l2.decision || "—")}${l2.probabilityStatus ? ` (${l2.probabilityStatus})` : ""}</b></span>
+              <span>参考库版本: <b class="mono">${esc(l2.bankBuiltAt ? formatShortTime(l2.bankBuiltAt) : "—")}</b></span>
+            </div>
+            <div class="l2-grid">
+              <div class="probe-subcard">
+                <div class="probe-subhead"><span>Top-5 行为指纹候选分布</span></div>
+                ${candHtml}
+              </div>
+              <div class="probe-subcard">
+                <div class="probe-subhead"><span>逐轮采样明细 (${samples.length} 轮)</span></div>
+                ${samplesHtml}
+              </div>
+            </div>
+          </div>
+        `;
+      })
+      .join("")}</div>`;
+  }
+
   function renderGallery(run) {
     const itemsWithHtml = (run?.items || []).filter((i) => i.l3?.html);
     el.tabBtnGallery.textContent = `L3 视觉动画对比${itemsWithHtml.length ? ` (${itemsWithHtml.length})` : ""}`;
+    el.tabBtnGallery.classList.toggle("tab-empty", itemsWithHtml.length === 0);
 
     if (itemsWithHtml.length === 0) {
       el.galleryContainer.innerHTML = `<div class="empty-state">勾选 L3 并完成检测后，各账号生成的 HTML/SVG 动画会在此隔离沙箱中并排播放。</div>`;
@@ -760,7 +1080,7 @@
       .map((item, idx) => {
         const st = item.l3.stats || {};
         return `
-          <div class="art-card">
+          <div class="art-card" data-detail-pin="${esc(item.pin)}">
             <div class="art-head">
               <span>${esc(item.provider)} / ${esc(item.label)} · <span class="mono">${esc(run.config.model)}</span></span>
               <span class="badge ${verdictBadgeClass(item.verdict)}">${esc(item.verdictLabel || "已生成")}</span>
@@ -800,16 +1120,96 @@
     });
   }
 
-  function renderHistory() {
-    el.tabBtnHistory.textContent = `历史记录${state.history.length ? ` (${state.history.length})` : ""}`;
-    el.clearHistoryBtn.classList.toggle("hidden", state.activeTab !== "history" || state.history.length === 0);
+  function renderAllResults(run) {
+    renderRunReport(run);
+    renderL1Details(run);
+    renderL2Details(run);
+    renderGallery(run);
+  }
 
-    if (state.history.length === 0) {
-      el.historyContainer.innerHTML = `<div class="empty-state">暂无历史检测记录。</div>`;
+  function renderHistoryModelOptions(models) {
+    const prev = state.historyFilter.model || "";
+    const opts = [
+      `<option value="">全部模型</option>`,
+      ...(models || []).map(
+        (m) => `<option value="${esc(m)}" ${m === prev ? "selected" : ""}>${esc(m)}</option>`
+      ),
+    ];
+    el.histModelFilter.innerHTML = opts.join("");
+    el.histModelFilter.value = prev;
+  }
+
+  function renderHistoryPagination() {
+    const hp = state.historyPage;
+    if (!hp || hp.total === 0) {
+      el.historyPagination.classList.add("hidden");
+      el.historyPagination.innerHTML = "";
+      return;
+    }
+    el.historyPagination.classList.remove("hidden");
+
+    const { page, totalPages, total, totalAll, pageSize } = hp;
+    const startIdx = (page - 1) * pageSize + 1;
+    const endIdx = Math.min(total, page * pageSize);
+    const infoText =
+      totalAll > total
+        ? `筛选结果 ${startIdx}–${endIdx} / ${total} 条（总计 ${totalAll} 条）`
+        : `第 ${startIdx}–${endIdx} 条，共 ${total} 条记录 · 第 ${page} / ${totalPages} 页`;
+
+    // Build compact page number list
+    const pages = [];
+    const addPage = (p) => {
+      if (p >= 1 && p <= totalPages && !pages.includes(p)) pages.push(p);
+    };
+    addPage(1);
+    for (let p = page - 1; p <= page + 1; p++) addPage(p);
+    addPage(totalPages);
+    pages.sort((a, b) => a - b);
+
+    const btnParts = [
+      `<button class="btn btn-xs" type="button" data-hist-page="${page - 1}" ${page <= 1 ? "disabled" : ""}>上一页</button>`,
+    ];
+    let lastP = 0;
+    for (const p of pages) {
+      if (lastP && p - lastP > 1) {
+        btnParts.push(`<span class="panel-meta" style="padding:0 3px">…</span>`);
+      }
+      btnParts.push(
+        `<button class="btn btn-xs page-btn ${p === page ? "active" : ""}" type="button" data-hist-page="${p}">${p}</button>`
+      );
+      lastP = p;
+    }
+    btnParts.push(
+      `<button class="btn btn-xs" type="button" data-hist-page="${page + 1}" ${page >= totalPages ? "disabled" : ""}>下一页</button>`
+    );
+
+    el.historyPagination.innerHTML = `
+      <span>${esc(infoText)}</span>
+      <div class="page-controls">${btnParts.join("")}</div>
+    `;
+  }
+
+  function renderHistory() {
+    const hp = state.historyPage;
+    const itemsList = hp?.items || [];
+    const totalAll = hp?.totalAll ?? itemsList.length;
+
+    el.tabBtnHistory.textContent = `历史记录${totalAll ? ` (${totalAll})` : ""}`;
+    el.clearHistoryBtn.classList.toggle("hidden", state.activeTab !== "history" || totalAll === 0);
+    renderHistoryModelOptions(hp?.models || []);
+
+    if (itemsList.length === 0) {
+      const hasFilter = Boolean(
+        state.historyFilter.query || state.historyFilter.model || state.historyFilter.layer
+      );
+      el.historyContainer.innerHTML = `<div class="empty-state">${
+        hasFilter ? "当前筛选条件下没有匹配的历史记录。" : "暂无历史检测记录。"
+      }</div>`;
+      renderHistoryPagination();
       return;
     }
 
-    const rows = state.history
+    const rows = itemsList
       .map((run) => {
         const items = run.items || [];
         const layers = [
@@ -887,26 +1287,66 @@
               ${!okN && !badN && !errN ? `<span class="badge b-skip">${esc(run.status)}</span>` : ""}
             </td>
             <td class="mono col-nowrap col-right" title="${esc(tokTip)}">${esc(tokSummary.display)}</td>
+            <td class="col-nowrap col-right">
+              <button class="btn btn-xs btn-ghost-danger" type="button" data-delete-run="${esc(run.id)}" title="删除这条历史记录">删除</button>
+            </td>
           </tr>
         `;
       })
       .join("");
 
     el.historyContainer.innerHTML = `
-      <table class="hist-table">
-        <thead>
-          <tr>
-            <th class="col-nowrap">时间</th>
-            <th>服务商</th>
-            <th class="col-nowrap">模型</th>
-            <th class="col-nowrap">检测层</th>
-            <th class="col-nowrap">结果概览</th>
-            <th class="col-nowrap col-right">单账号 Token</th>
-          </tr>
-        </thead>
-        <tbody>${rows}</tbody>
-      </table>
+      <div class="hist-table-wrap">
+        <table class="hist-table">
+          <thead>
+            <tr>
+              <th class="col-nowrap">时间</th>
+              <th>服务商</th>
+              <th class="col-nowrap">模型</th>
+              <th class="col-nowrap">检测层</th>
+              <th class="col-nowrap">结果概览</th>
+              <th class="col-nowrap col-right">单账号 Token</th>
+              <th class="col-nowrap col-right">操作</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
     `;
+    renderHistoryPagination();
+  }
+
+  async function loadHistoryPage(page = state.historyPage.page) {
+    const params = new URLSearchParams();
+    params.set("page", String(Math.max(1, page)));
+    params.set("pageSize", String(state.historyPage.pageSize || 20));
+    if (state.historyFilter.query) params.set("q", state.historyFilter.query);
+    if (state.historyFilter.model) params.set("model", state.historyFilter.model);
+    if (state.historyFilter.layer) params.set("layer", state.historyFilter.layer);
+    const res = await api(`/history?${params.toString()}`);
+    state.historyPage = {
+      items: res.items || [],
+      total: res.total ?? 0,
+      totalAll: res.totalAll ?? res.total ?? 0,
+      page: res.page ?? 1,
+      pageSize: res.pageSize ?? state.historyPage.pageSize,
+      totalPages: res.totalPages ?? 1,
+      models: res.models || [],
+    };
+    renderHistory();
+  }
+
+  async function loadHistoryContextForModel(model) {
+    if (!model) {
+      state.historyContext = [];
+      return;
+    }
+    try {
+      const res = await api(`/history/context?model=${encodeURIComponent(model)}`);
+      state.historyContext = res.items || [];
+    } catch {
+      state.historyContext = [];
+    }
   }
 
   function makeFilename(item, model) {
@@ -959,8 +1399,7 @@
 
     es.addEventListener("snapshot", (ev) => {
       state.currentRun = JSON.parse(ev.data);
-      renderRunReport(state.currentRun);
-      renderGallery(state.currentRun);
+      renderAllResults(state.currentRun);
       syncRunButtons();
     });
 
@@ -979,6 +1418,8 @@
       const idx = state.currentRun.items.findIndex((i) => i.pin === updated.pin);
       if (idx >= 0) state.currentRun.items[idx] = updated;
       renderRunReport(state.currentRun);
+      if (updated.l1 && updated.l1.status !== "disabled") renderL1Details(state.currentRun);
+      if (updated.l2 && updated.l2.status !== "disabled") renderL2Details(state.currentRun);
       if (updated.l3?.html) renderGallery(state.currentRun);
     });
 
@@ -986,15 +1427,15 @@
       state.currentRun = JSON.parse(ev.data);
       es.close();
       state.eventSource = null;
-      renderRunReport(state.currentRun);
-      renderGallery(state.currentRun);
       syncRunButtons();
       try {
-        const [histRes, bankRes] = await Promise.all([api("/history"), api("/bank/status")]);
-        state.history = histRes.history || [];
-        renderHistory();
-        renderBankStatus(bankRes.bank);
+        await Promise.all([
+          loadHistoryPage(1),
+          loadHistoryContextForModel(state.currentRun?.config?.model),
+          api("/bank/status").then((bankRes) => renderBankStatus(bankRes.bank)),
+        ]);
       } catch {}
+      renderAllResults(state.currentRun);
     });
 
     es.onerror = () => {
@@ -1037,9 +1478,9 @@
       };
       const res = await api("/probe", { method: "POST", body: JSON.stringify(payload) });
       state.currentRun = res.run;
+      await loadHistoryContextForModel(payload.model);
       switchTab("report");
-      renderRunReport(state.currentRun);
-      renderGallery(state.currentRun);
+      renderAllResults(state.currentRun);
       syncRunButtons();
       connectRunEvents(res.runId);
     } catch (err) {
@@ -1192,9 +1633,9 @@
   });
 
   el.reportContainer.addEventListener("click", (ev) => {
-    const galleryBtn = ev.target.closest("[data-open-gallery]");
-    if (galleryBtn) {
-      switchTab("gallery");
+    const layerJump = ev.target.closest("[data-open-layer]");
+    if (layerJump) {
+      focusPinInTab(layerJump.dataset.openLayer, layerJump.dataset.pin || "");
       return;
     }
     const layerBtn = ev.target.closest("[data-analysis-layer]");
@@ -1210,22 +1651,89 @@
     }
   });
 
-  el.historyContainer.addEventListener("click", (ev) => {
+  el.historyContainer.addEventListener("click", async (ev) => {
+    const delBtn = ev.target.closest("[data-delete-run]");
+    if (delBtn) {
+      ev.stopPropagation();
+      const runId = delBtn.dataset.deleteRun;
+      if (!runId) return;
+      if (!window.confirm("确定删除这条历史测试记录吗？删除后无法恢复。")) return;
+      try {
+        await api(`/history/${encodeURIComponent(runId)}`, { method: "DELETE" });
+        const nextPage =
+          state.historyPage.items.length <= 1 && state.historyPage.page > 1
+            ? state.historyPage.page - 1
+            : state.historyPage.page;
+        await loadHistoryPage(nextPage);
+        if (state.currentRun?.config?.model) {
+          await loadHistoryContextForModel(state.currentRun.config.model);
+          renderRunReport(state.currentRun);
+        }
+      } catch (err) {
+        showError(`删除历史记录失败: ${err.message}`);
+      }
+      return;
+    }
+
     const row = ev.target.closest("tr[data-run-id]");
     if (!row) return;
-    const found = state.history.find((r) => r.id === row.dataset.runId);
-    if (!found) return;
-    state.currentRun = found;
-    renderRunReport(found);
-    renderGallery(found);
-    syncRunButtons();
-    switchTab("report");
+    const runId = row.dataset.runId;
+    if (!runId) return;
+    try {
+      const detail = await api(`/history/${encodeURIComponent(runId)}`);
+      if (!detail?.run) return;
+      state.currentRun = detail.run;
+      state.historyContext = detail.historyContext || [];
+      renderAllResults(state.currentRun);
+      syncRunButtons();
+      switchTab("report");
+    } catch (err) {
+      showError(`加载历史详情失败: ${err.message}`);
+    }
+  });
+
+  el.historyPagination.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-hist-page]");
+    if (!btn || btn.disabled) return;
+    const p = Number(btn.dataset.histPage);
+    if (Number.isFinite(p) && p >= 1) {
+      loadHistoryPage(p).catch((err) => showError(`翻页失败: ${err.message}`));
+    }
+  });
+
+  let histSearchTimer = null;
+  el.histSearchInput.addEventListener("input", () => {
+    state.historyFilter.query = el.histSearchInput.value.trim();
+    clearTimeout(histSearchTimer);
+    histSearchTimer = setTimeout(() => {
+      loadHistoryPage(1).catch((err) => showError(`搜索历史失败: ${err.message}`));
+    }, 220);
+  });
+
+  el.histModelFilter.addEventListener("change", () => {
+    state.historyFilter.model = el.histModelFilter.value;
+    loadHistoryPage(1).catch((err) => showError(`筛选历史失败: ${err.message}`));
+  });
+
+  el.histLayerFilter.addEventListener("change", () => {
+    state.historyFilter.layer = el.histLayerFilter.value;
+    loadHistoryPage(1).catch((err) => showError(`筛选历史失败: ${err.message}`));
+  });
+
+  el.histPageSizeSelect.addEventListener("change", () => {
+    state.historyPage.pageSize = Number(el.histPageSizeSelect.value) || 20;
+    loadHistoryPage(1).catch((err) => showError(`切换每页条数失败: ${err.message}`));
   });
 
   el.clearHistoryBtn.addEventListener("click", async () => {
+    const total = state.historyPage?.totalAll || 0;
+    if (!window.confirm(`确定清空全部 ${total} 条历史检测记录吗？历史记录是重要的对比参考，清空后无法恢复。`)) {
+      return;
+    }
     await api("/history", { method: "DELETE" }).catch(() => {});
-    state.history = [];
-    renderHistory();
+    state.historyContext = [];
+    await loadHistoryPage(1).catch(() => {});
+    if (state.currentRun) renderRunReport(state.currentRun);
   });
 
   el.modalToggleCodeBtn.addEventListener("click", () => {
@@ -1246,7 +1754,29 @@
       const data = await api("/bootstrap");
       state.accounts = data.accounts || [];
       state.defaultL3Prompt = data.defaults?.l3Prompt || "";
-      state.history = data.history || [];
+      state.historyContext = data.historyContext || [];
+      if (data.historyPage) {
+        state.historyPage = {
+          items: data.historyPage.items || [],
+          total: data.historyPage.total ?? 0,
+          totalAll: data.historyPage.totalAll ?? data.historyPage.total ?? 0,
+          page: data.historyPage.page ?? 1,
+          pageSize: data.historyPage.pageSize ?? 20,
+          totalPages: data.historyPage.totalPages ?? 1,
+          models: data.historyPage.models || [],
+        };
+      } else {
+        const list = data.history || [];
+        state.historyPage = {
+          items: list,
+          total: list.length,
+          totalAll: list.length,
+          page: 1,
+          pageSize: 20,
+          totalPages: 1,
+          models: [],
+        };
+      }
 
       if (data.gatewayError) {
         el.gatewayBadge.textContent = "网关未连通";
@@ -1279,10 +1809,11 @@
       applyPreset("official");
       renderHistory();
 
-      if (state.history.length > 0) {
-        state.currentRun = state.history[0];
-        renderRunReport(state.currentRun);
-        renderGallery(state.currentRun);
+      if (data.latestRun) {
+        state.currentRun = data.latestRun;
+        renderAllResults(state.currentRun);
+      } else {
+        renderAllResults(null);
       }
     } catch (err) {
       el.gatewayBadge.textContent = "服务异常";

@@ -179,18 +179,32 @@
       <div class="tabs">
         <div class="tab-list">
           <button class="tab active" type="button" data-tab="report" id="tabBtnReport">综合检测报告</button>
+          <button class="tab" type="button" data-tab="l1" id="tabBtnL1">L1 硬探针明细</button>
+          <button class="tab" type="button" data-tab="l2" id="tabBtnL2">L2 指纹明细</button>
           <button class="tab" type="button" data-tab="gallery" id="tabBtnGallery">L3 视觉动画对比</button>
           <button class="tab" type="button" data-tab="history" id="tabBtnHistory">历史记录</button>
         </div>
         <div class="head-right">
           <span class="panel-meta" id="runSummaryMeta">尚未运行检测</span>
-          <button class="btn btn-xs hidden" type="button" id="clearHistoryBtn">清空历史</button>
+          <button class="btn btn-xs btn-ghost-danger hidden" type="button" id="clearHistoryBtn" title="清空全部本地历史记录">清空全部</button>
         </div>
       </div>
 
       <div class="tab-panel active" id="tab-report">
         <div class="empty-state" id="reportContainer">
           选择左侧账号和检测层后，点击右上角「开始检测」按需发起探测。
+        </div>
+      </div>
+
+      <div class="tab-panel" id="tab-l1">
+        <div class="empty-state" id="l1Container">
+          勾选 L1 并完成检测后，各账号的文本/音频双探针完整参数、首字延迟与回复原文会在此展示。
+        </div>
+      </div>
+
+      <div class="tab-panel" id="tab-l2">
+        <div class="empty-state" id="l2Container">
+          勾选 L2 并完成检测后，各账号的 Top-5 候选概率分布、模型家族判定与逐轮采样明细会在此展示。
         </div>
       </div>
 
@@ -201,7 +215,27 @@
       </div>
 
       <div class="tab-panel" id="tab-history">
-        <div class="empty-state" id="historyContainer">暂无历史检测记录。</div>
+        <div class="hist-toolbar" id="historyToolbar">
+          <input class="input search-input" id="histSearchInput" type="search" placeholder="搜索服务商 / 账号 / 模型 / Run ID…">
+          <select class="select select-xs" id="histModelFilter" title="按模型筛选">
+            <option value="">全部模型</option>
+          </select>
+          <select class="select select-xs" id="histLayerFilter" title="按检测层筛选">
+            <option value="">全部检测层</option>
+            <option value="l1">含 L1</option>
+            <option value="l2">含 L2</option>
+            <option value="l3">含 L3</option>
+          </select>
+          <select class="select select-xs" id="histPageSizeSelect" title="每页显示条数">
+            <option value="10">10 条/页</option>
+            <option value="20" selected>20 条/页</option>
+            <option value="50">50 条/页</option>
+          </select>
+        </div>
+        <div id="historyContainer">
+          <div class="empty-state">暂无历史检测记录。</div>
+        </div>
+        <div class="pagination hidden" id="historyPagination"></div>
       </div>
     </section>
   </div>
