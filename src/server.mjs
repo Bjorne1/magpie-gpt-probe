@@ -323,7 +323,7 @@ export async function startProbeServer({
         return;
       }
 
-      const probeMatch = pathname.match(/^\/api\/probe\/([a-zA-Z0-9_-]+)(?:\/(events|cancel))?$/);
+      const probeMatch = pathname.match(/^\/api\/probe\/([a-zA-Z0-9_-]+)(?:\/(events|cancel|retry))?$/);
       if (probeMatch) {
         const [, runId, sub] = probeMatch;
         if (!sub && method === "GET") {
@@ -338,6 +338,16 @@ export async function startProbeServer({
         if (sub === "cancel" && method === "POST") {
           const ok = runner.cancelRun(runId);
           sendJson(req, res, 200, { ok });
+          return;
+        }
+        if (sub === "retry" && method === "POST") {
+          const body = await readJsonBody(req);
+          try {
+            const run = runner.retryRun(runId, body);
+            sendJson(req, res, 200, { runId: run.id, run });
+          } catch (err) {
+            sendJson(req, res, err?.statusCode || 400, { error: String(err?.message || err) });
+          }
           return;
         }
         if (sub === "events" && method === "GET") {

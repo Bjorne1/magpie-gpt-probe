@@ -543,6 +543,48 @@ html, body {
   line-height: 1.45;
 }
 .stage-detail b { color: var(--fg); }
+.stage-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.btn-retry {
+  border-color: var(--warn);
+  color: var(--warn);
+  background: var(--warn-bg);
+}
+.btn-retry:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+.btn-retry-subtle {
+  color: var(--muted-fg);
+}
+.btn-retry-subtle:hover:not(:disabled) {
+  color: var(--fg);
+}
+.report-retry-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--warn);
+  background: var(--warn-bg);
+  font-size: 12px;
+  color: var(--fg);
+}
+.report-retry-hint {
+  color: var(--muted-fg);
+}
+.report-retry-hint b {
+  color: var(--fg);
+}
 .stage-tok {
   margin-top: 5px;
   padding-top: 5px;

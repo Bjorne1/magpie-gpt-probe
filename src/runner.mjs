@@ -4,6 +4,16 @@ import { runL1Probe } from "./l1-probe.mjs";
 import { runL2Fingerprint } from "./l2-fingerprint.mjs";
 import { runL3Visual } from "./l3-visual.mjs";
 
+function sumLayerElapsedMs(item) {
+  return (
+    Number(item?.l1?.elapsedMs || 0) +
+    Number(item?.l2?.elapsedMs || 0) +
+    Number(item?.l3?.elapsedMs || 0)
+  );
+}
+
+const VALID_LAYERS = ["l1", "l2", "l3"];
+
 export function computeOverallVerdict(item) {
   if (item.l1?.status === "degraded") {
     return {
@@ -91,6 +101,7 @@ export function createProbeRunner({
         l3Effort,
         l2Rounds,
         shortCircuitOnL1Fail,
+        concurrency,
         layers,
         l3Prompt,
       },
@@ -285,6 +296,245 @@ export function createProbeRunner({
     }, 10 * 60 * 1000).unref?.();
   }
 
+  async function executeRetryAccount(entry, item, targetLayers, prevLayers) {
+    const { run, controller } = entry;
+    const { signal } = controller;
+    const { model, protocol, l12Effort, l3Effort, l2Rounds, shortCircuitOnL1Fail, l3Prompt } =
+      run.config;
+
+    const restoreRemaining = (fromIdx) => {
+      for (let i = fromIdx; i < targetLayers.length; i++) {
+        const l = targetLayers[i];
+        item[l] = prevLayers[l];
+      }
+    };
+
+    if (signal.aborted) {
+      restoreRemaining(0);
+      item.usage = mergeUsage(item.l1?.usage, item.l2?.usage, item.l3?.usage);
+      item.elapsedMs = sumLayerElapsedMs(item);
+      const overall = computeOverallVerdict(item);
+      item.verdict = overall.verdict;
+      item.verdictLabel = overall.label;
+      item.status = "done";
+      item.progressText = "重试已取消";
+      emit(run.id, "item_update", item);
+      return;
+    }
+
+    item.status = "running";
+    item.progressText = `准备重试 ${targetLayers.map((l) => l.toUpperCase()).join(" / ")}…`;
+    emit(run.id, "item_update", item);
+
+    let effectiveProtocol =
+      !targetLayers.includes("l1") && item.l1?.protocol ? item.l1.protocol : protocol;
+
+    const pushProgress = (p) => {
+      item.progressText = p.message || "";
+      emit(run.id, "item_progress", {
+        pin: item.pin,
+        stage: p.stage,
+        step: p.step,
+        message: item.progressText,
+      });
+    };
+
+    for (let i = 0; i < targetLayers.length; i++) {
+      const layer = targetLayers[i];
+      if (signal.aborted) {
+        restoreRemaining(i);
+        break;
+      }
+
+      if (layer === "l1") {
+        item.l1 = await l1Runner({
+          gatewayUrl,
+          apiKey,
+          provider: item.provider,
+          pin: item.pin,
+          model,
+          protocol: effectiveProtocol,
+          effort: l12Effort,
+          signal,
+          onProgress: pushProgress,
+        });
+        if (item.l1?.protocol) {
+          effectiveProtocol = item.l1.protocol;
+        }
+        if (item.l1?.status === "ok") {
+          item.shortCircuited = false;
+        }
+        item.usage = mergeUsage(item.l1?.usage, item.l2?.usage, item.l3?.usage);
+        item.elapsedMs = sumLayerElapsedMs(item);
+
+        const remaining = targetLayers.slice(i + 1);
+        if (
+          shortCircuitOnL1Fail &&
+          (item.l1.status === "degraded" || item.l1.status === "error") &&
+          remaining.length > 0
+        ) {
+          item.shortCircuited = true;
+          const skipReason =
+            item.l1.status === "degraded"
+              ? "L1 已判定降智，按短接策略立刻停止以节省 token"
+              : "L1 请求失败，按短接策略跳过后续层";
+          for (const nextLayer of remaining) {
+            item[nextLayer] = { status: "skipped", reason: skipReason };
+          }
+          break;
+        }
+        emit(run.id, "item_update", item);
+      } else if (layer === "l2") {
+        item.l2 = await l2Runner({
+          dataDir: storage.dataDir,
+          gatewayUrl,
+          apiKey,
+          provider: item.provider,
+          pin: item.pin,
+          model,
+          protocol: effectiveProtocol,
+          effort: l12Effort,
+          rounds: l2Rounds,
+          signal,
+          onProgress: pushProgress,
+        });
+        item.usage = mergeUsage(item.l1?.usage, item.l2?.usage, item.l3?.usage);
+        item.elapsedMs = sumLayerElapsedMs(item);
+        emit(run.id, "item_update", item);
+      } else if (layer === "l3") {
+        item.l3 = await l3Runner({
+          gatewayUrl,
+          apiKey,
+          provider: item.provider,
+          pin: item.pin,
+          model,
+          protocol: effectiveProtocol,
+          effort: l3Effort,
+          prompt: l3Prompt,
+          signal,
+          onProgress: pushProgress,
+        });
+        item.usage = mergeUsage(item.l1?.usage, item.l2?.usage, item.l3?.usage);
+        item.elapsedMs = sumLayerElapsedMs(item);
+        emit(run.id, "item_update", item);
+      }
+    }
+
+    item.usage = mergeUsage(item.l1?.usage, item.l2?.usage, item.l3?.usage);
+    item.elapsedMs = sumLayerElapsedMs(item);
+    const overall = computeOverallVerdict(item);
+    item.verdict = overall.verdict;
+    item.verdictLabel = overall.label;
+    item.status = "done";
+    item.progressText = signal.aborted ? "重试已取消" : overall.label;
+    emit(run.id, "item_update", item);
+  }
+
+  async function executeRetry(entry, jobs, concurrency) {
+    const { run, controller } = entry;
+    let cursor = 0;
+    const workerCount = Math.min(concurrency, jobs.length);
+
+    async function worker() {
+      while (cursor < jobs.length) {
+        const idx = cursor++;
+        const job = jobs[idx];
+        await executeRetryAccount(entry, job.item, job.layers, job.prevLayers);
+      }
+    }
+
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    run.status = controller.signal.aborted ? "cancelled" : "done";
+    run.finishedAt = new Date().toISOString();
+    storage?.appendRun(run);
+    emit(run.id, "run_done", run);
+
+    setTimeout(() => {
+      const e = activeRuns.get(run.id);
+      if (e && e.listeners.size === 0) activeRuns.delete(run.id);
+    }, 10 * 60 * 1000).unref?.();
+  }
+
+  function retryRun(runId, params = {}) {
+    const existingEntry = activeRuns.get(runId);
+    if (existingEntry && existingEntry.run.status === "running") {
+      const err = new Error("该检测任务正在运行中，请等待完成或先停止后再重试");
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const baseRun = existingEntry?.run || storage?.getRunById?.(runId);
+    if (!baseRun) {
+      const err = new Error("未找到对应的检测记录");
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const run = existingEntry?.run || structuredClone(baseRun);
+    const rawTargets = Array.isArray(params.targets)
+      ? params.targets
+      : params.pin
+      ? [{ pin: params.pin, layers: params.layers }]
+      : [];
+
+    const mergedByPin = new Map();
+    for (const t of rawTargets) {
+      const pin = String(t?.pin || "").trim();
+      if (!pin) continue;
+      const reqLayers = Array.isArray(t?.layers) ? t.layers : [t?.layer];
+      if (!mergedByPin.has(pin)) mergedByPin.set(pin, new Set());
+      for (const l of reqLayers) {
+        const key = String(l || "").toLowerCase();
+        if (VALID_LAYERS.includes(key) && run.config?.layers?.[key]) {
+          mergedByPin.get(pin).add(key);
+        }
+      }
+    }
+
+    const jobs = [];
+    for (const item of run.items || []) {
+      const layerSet = mergedByPin.get(item.pin);
+      if (!layerSet || layerSet.size === 0) continue;
+      const layers = VALID_LAYERS.filter((l) => layerSet.has(l));
+      const prevLayers = {};
+      for (const l of layers) {
+        prevLayers[l] = item[l];
+        item[l] = { status: "running" };
+      }
+      item.status = "running";
+      item.progressText = `排队重试 ${layers.map((l) => l.toUpperCase()).join(" / ")}…`;
+      jobs.push({ item, layers, prevLayers });
+    }
+
+    if (jobs.length === 0) {
+      const err = new Error("没有可重试的检测层");
+      err.statusCode = 400;
+      throw err;
+    }
+
+    run.status = "running";
+    run.finishedAt = null;
+    const concurrency = Math.max(
+      1,
+      Math.min(6, Number(params.concurrency) || Number(run.config?.concurrency) || 3)
+    );
+
+    const controller = new AbortController();
+    const listeners = existingEntry?.listeners || new Set();
+    const entry = { run, controller, listeners };
+    activeRuns.set(run.id, entry);
+
+    executeRetry(entry, jobs, concurrency).catch((err) => {
+      run.status = "done";
+      run.error = String(err?.message || err);
+      run.finishedAt = new Date().toISOString();
+      storage?.appendRun(run);
+      emit(run.id, "run_done", run);
+    });
+
+    return run;
+  }
+
   function getRun(runId) {
     const entry = activeRuns.get(runId);
     if (entry) return entry.run;
@@ -315,6 +565,7 @@ export function createProbeRunner({
 
   return {
     startRun,
+    retryRun,
     getRun,
     subscribe,
     cancelRun,

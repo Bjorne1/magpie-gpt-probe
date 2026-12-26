@@ -434,9 +434,58 @@
     return `<div class="stage-tok"><span>${parts.join(" · ")}</span>${renderFlagBadges(flags)}</div>`;
   }
 
-  function renderStageL1(l1, pin, diag) {
-    if (!l1) return `<div class="stage-box"><div class="stage-title"><span>L1 硬探针</span><span class="badge b-skip">等待中</span></div><div class="stage-detail">等待执行…</div></div>`;
+  function renderStageRetryBtn(layer, pin, isRunRunning, emphasize = false) {
+    const label = emphasize ? `↻ 重试 ${layer.toUpperCase()}` : "↻ 重试";
+    const cls = emphasize ? "btn btn-xs btn-retry" : "btn btn-xs btn-retry-subtle";
+    const dis = isRunRunning ? " disabled" : "";
+    return `<button class="${cls}" type="button" data-retry-layer="${layer}" data-pin="${esc(pin)}" title="仅重新检测该账号的 ${layer.toUpperCase()}，保留其他层结果"${dis}>${label}</button>`;
+  }
+
+  function collectFailedRetryTargets(run) {
+    const targets = [];
+    let layerCount = 0;
+    const enabled = run?.config?.layers || {};
+    for (const item of run?.items || []) {
+      const layers = [];
+      const l1Failed = item.l1?.status === "error" || !item.l1;
+      if (enabled.l1 && l1Failed) {
+        layers.push("l1");
+      }
+      if (
+        enabled.l2 &&
+        (!item.l2 ||
+          item.l2.status === "error" ||
+          item.l2.status === "inconclusive" ||
+          (item.l2.status === "skipped" && l1Failed))
+      ) {
+        layers.push("l2");
+      }
+      if (
+        enabled.l3 &&
+        (!item.l3 || item.l3.status === "error" || (item.l3.status === "skipped" && l1Failed))
+      ) {
+        layers.push("l3");
+      }
+      if (layers.length > 0) {
+        targets.push({ pin: item.pin, layers });
+        layerCount += layers.length;
+      }
+    }
+    return { targets, layerCount };
+  }
+
+  function renderStageL1(l1, pin, diag, isRunRunning) {
+    if (!l1) {
+      return `<div class="stage-box"><div class="stage-title"><span>L1 硬探针</span><span class="badge b-skip">等待中</span></div><div class="stage-detail">${
+        isRunRunning
+          ? "等待执行…"
+          : `未完成<div class="stage-actions">${renderStageRetryBtn("l1", pin, isRunRunning, true)}</div>`
+      }</div></div>`;
+    }
     if (l1.status === "disabled") return `<div class="stage-box"><div class="stage-title"><span>L1 硬探针</span><span class="badge b-skip">未勾选</span></div><div class="stage-detail">—</div></div>`;
+    if (l1.status === "running") {
+      return `<div class="stage-box"><div class="stage-title"><span>L1 硬探针</span><span class="badge b-warn">重试中</span></div><div class="stage-detail">正在重新检测…</div></div>`;
+    }
 
     const badgeText = l1.status === "ok" ? "通过" : l1.status === "degraded" ? "降智" : "失败";
     const topPText =
@@ -461,19 +510,31 @@
         </div>
         <div class="stage-detail">
           top_p: ${topPText}${l1.serviceTier ? ` · tier: ${esc(l1.serviceTier)}` : ""}<br>
-          ${audioLine}<br>
-          <button class="btn btn-xs" type="button" data-open-layer="l1" data-pin="${esc(pin)}" style="margin-top:4px">查看 L1 明细 →</button>
+          ${audioLine}
+          <div class="stage-actions">
+            <button class="btn btn-xs" type="button" data-open-layer="l1" data-pin="${esc(pin)}">查看 L1 明细 →</button>
+            ${renderStageRetryBtn("l1", pin, isRunRunning, l1.status === "error")}
+          </div>
         </div>
         ${renderStageTokenFooter(diag?.metrics, diag?.flags)}
       </div>
     `;
   }
 
-  function renderStageL2(l2, pin, diag) {
-    if (!l2) return `<div class="stage-box"><div class="stage-title"><span>L2 行为指纹</span><span class="badge b-skip">等待中</span></div><div class="stage-detail">等待执行…</div></div>`;
+  function renderStageL2(l2, pin, diag, isRunRunning) {
+    if (!l2) {
+      return `<div class="stage-box"><div class="stage-title"><span>L2 行为指纹</span><span class="badge b-skip">等待中</span></div><div class="stage-detail">${
+        isRunRunning
+          ? "等待执行…"
+          : `未完成<div class="stage-actions">${renderStageRetryBtn("l2", pin, isRunRunning, true)}</div>`
+      }</div></div>`;
+    }
     if (l2.status === "disabled") return `<div class="stage-box"><div class="stage-title"><span>L2 行为指纹</span><span class="badge b-skip">未勾选</span></div><div class="stage-detail">—</div></div>`;
+    if (l2.status === "running") {
+      return `<div class="stage-box"><div class="stage-title"><span>L2 行为指纹</span><span class="badge b-warn">重试中</span></div><div class="stage-detail">正在重新检测…</div></div>`;
+    }
     if (l2.status === "skipped") {
-      return `<div class="stage-box"><div class="stage-title"><span>L2 行为指纹</span><span class="badge b-skip">已跳过</span></div><div class="stage-detail">${esc(l2.reason || "已短接")}</div></div>`;
+      return `<div class="stage-box"><div class="stage-title"><span>L2 行为指纹</span><span class="badge b-skip">已跳过</span></div><div class="stage-detail">${esc(l2.reason || "已短接")}<div class="stage-actions">${renderStageRetryBtn("l2", pin, isRunRunning, true)}</div></div></div>`;
     }
 
     const badgeText =
@@ -492,6 +553,7 @@
       })
       .join("<br>");
 
+    const emphasizeRetry = l2.status === "error" || l2.status === "inconclusive";
     return `
       <div class="stage-box">
         <div class="stage-title">
@@ -499,22 +561,34 @@
           <span class="badge ${verdictBadgeClass(l2.status)}">${badgeText}</span>
         </div>
         <div class="stage-detail">
-          ${topList || esc(l2.summary || l2.error || "无排名")}<br>
-          <button class="btn btn-xs" type="button" data-open-layer="l2" data-pin="${esc(pin)}" style="margin-top:4px">查看 L2 明细 →</button>
+          ${topList || esc(l2.summary || l2.error || "无排名")}
+          <div class="stage-actions">
+            <button class="btn btn-xs" type="button" data-open-layer="l2" data-pin="${esc(pin)}">查看 L2 明细 →</button>
+            ${renderStageRetryBtn("l2", pin, isRunRunning, emphasizeRetry)}
+          </div>
         </div>
         ${renderStageTokenFooter(diag?.metrics, diag?.flags)}
       </div>
     `;
   }
 
-  function renderStageL3(l3, pin, diag) {
-    if (!l3) return `<div class="stage-box"><div class="stage-title"><span>L3 视觉盲测</span><span class="badge b-skip">等待中</span></div><div class="stage-detail">等待执行…</div></div>`;
+  function renderStageL3(l3, pin, diag, isRunRunning) {
+    if (!l3) {
+      return `<div class="stage-box"><div class="stage-title"><span>L3 视觉盲测</span><span class="badge b-skip">等待中</span></div><div class="stage-detail">${
+        isRunRunning
+          ? "等待执行…"
+          : `未完成<div class="stage-actions">${renderStageRetryBtn("l3", pin, isRunRunning, true)}</div>`
+      }</div></div>`;
+    }
     if (l3.status === "disabled") return `<div class="stage-box"><div class="stage-title"><span>L3 视觉盲测</span><span class="badge b-skip">未勾选</span></div><div class="stage-detail">—</div></div>`;
+    if (l3.status === "running") {
+      return `<div class="stage-box"><div class="stage-title"><span>L3 视觉盲测</span><span class="badge b-warn">重试中</span></div><div class="stage-detail">正在重新生成…</div></div>`;
+    }
     if (l3.status === "skipped") {
-      return `<div class="stage-box"><div class="stage-title"><span>L3 视觉盲测</span><span class="badge b-skip">已跳过</span></div><div class="stage-detail">${esc(l3.reason || "已短接")}</div></div>`;
+      return `<div class="stage-box"><div class="stage-title"><span>L3 视觉盲测</span><span class="badge b-skip">已跳过</span></div><div class="stage-detail">${esc(l3.reason || "已短接")}<div class="stage-actions">${renderStageRetryBtn("l3", pin, isRunRunning, true)}</div></div></div>`;
     }
     if (l3.status === "error") {
-      return `<div class="stage-box"><div class="stage-title"><span>L3 视觉盲测</span><span class="badge b-bad">失败</span></div><div class="stage-detail">${esc(l3.error || "生成失败")}</div></div>`;
+      return `<div class="stage-box"><div class="stage-title"><span>L3 视觉盲测</span><span class="badge b-bad">失败</span></div><div class="stage-detail">${esc(l3.error || "生成失败")}<div class="stage-actions">${renderStageRetryBtn("l3", pin, isRunRunning, true)}</div></div></div>`;
     }
     const st = l3.stats || {};
     return `
@@ -524,8 +598,11 @@
           <span class="badge ${verdictBadgeClass(l3.status)}">${st.hasSvg ? "已渲染" : "结构异常"}</span>
         </div>
         <div class="stage-detail">
-          SVG 元素: <b>${st.svgElements || 0}</b> · 动画: <b>${st.hasAnimation ? "有" : "未检测到"}</b> · ${st.lineCount || 0} 行<br>
-          <button class="btn btn-xs" type="button" data-open-layer="gallery" data-pin="${esc(pin)}" style="margin-top:4px">查看动画对比 →</button>
+          SVG 元素: <b>${st.svgElements || 0}</b> · 动画: <b>${st.hasAnimation ? "有" : "未检测到"}</b> · ${st.lineCount || 0} 行
+          <div class="stage-actions">
+            <button class="btn btn-xs" type="button" data-open-layer="gallery" data-pin="${esc(pin)}">查看动画对比 →</button>
+            ${renderStageRetryBtn("l3", pin, isRunRunning, false)}
+          </div>
         </div>
         ${renderStageTokenFooter(diag?.metrics, diag?.flags)}
       </div>
@@ -768,9 +845,21 @@
       }
     }
 
+    const isRunRunning = run.status === "running";
+    const failedSummary = collectFailedRetryTargets(run);
+    const retryBannerHtml =
+      !isRunRunning && failedSummary.layerCount > 0
+        ? `
+          <div class="report-retry-bar">
+            <span class="report-retry-hint">本次检测存在 <b>${failedSummary.layerCount}</b> 个失败/未完成层（涉及 ${failedSummary.targets.length} 个账号），可原位补跑并保留其他层结果。</span>
+            <button class="btn btn-xs btn-retry" type="button" data-retry-failed="1">↻ 重试全部失败层 (${failedSummary.layerCount})</button>
+          </div>
+        `
+        : "";
+
     const analysisHtml = renderAnalysisPanel(run, enabledLayers, comparisons);
 
-    const html = `${analysisHtml}<div class="result-cards">${run.items
+    const html = `${retryBannerHtml}${analysisHtml}<div class="result-cards">${run.items
       .map((item) => {
         const statusBadge =
           item.status === "done"
@@ -798,9 +887,9 @@
               </div>
             </div>
             <div class="stage-grid">
-              ${renderStageL1(item.l1, item.pin, diagByPinLayer.get(`${item.pin}::l1`))}
-              ${renderStageL2(item.l2, item.pin, diagByPinLayer.get(`${item.pin}::l2`))}
-              ${renderStageL3(item.l3, item.pin, diagByPinLayer.get(`${item.pin}::l3`))}
+              ${renderStageL1(item.l1, item.pin, diagByPinLayer.get(`${item.pin}::l1`), isRunRunning)}
+              ${renderStageL2(item.l2, item.pin, diagByPinLayer.get(`${item.pin}::l2`), isRunRunning)}
+              ${renderStageL3(item.l3, item.pin, diagByPinLayer.get(`${item.pin}::l3`), isRunRunning)}
             </div>
           </div>
         `;
@@ -1507,6 +1596,32 @@
     }
   }
 
+  async function retryProbeTargets(targets) {
+    showError("");
+    if (!state.currentRun?.id) return;
+    if (state.currentRun.status === "running") {
+      showError("当前检测任务仍在运行中，请等待完成或先停止后再重试。");
+      return;
+    }
+    if (!Array.isArray(targets) || targets.length === 0) return;
+
+    try {
+      const res = await api(`/probe/${encodeURIComponent(state.currentRun.id)}/retry`, {
+        method: "POST",
+        body: JSON.stringify({
+          targets,
+          concurrency: Number(el.concurrencySelect.value) || undefined,
+        }),
+      });
+      state.currentRun = res.run;
+      renderAllResults(state.currentRun);
+      syncRunButtons();
+      connectRunEvents(res.runId);
+    } catch (err) {
+      showError(`发起重试失败: ${err.message}`);
+    }
+  }
+
   // Event bindings
   document.querySelectorAll("[data-preset]").forEach((btn) => {
     btn.addEventListener("click", () => applyPreset(btn.dataset.preset));
@@ -1656,6 +1771,19 @@
   });
 
   el.reportContainer.addEventListener("click", (ev) => {
+    const retryFailedBtn = ev.target.closest("[data-retry-failed]");
+    if (retryFailedBtn && !retryFailedBtn.disabled) {
+      const { targets } = collectFailedRetryTargets(state.currentRun);
+      if (targets.length > 0) retryProbeTargets(targets);
+      return;
+    }
+    const retryLayerBtn = ev.target.closest("[data-retry-layer]");
+    if (retryLayerBtn && !retryLayerBtn.disabled) {
+      const pin = retryLayerBtn.dataset.pin;
+      const layer = retryLayerBtn.dataset.retryLayer;
+      if (pin && layer) retryProbeTargets([{ pin, layers: [layer] }]);
+      return;
+    }
     const auditBtn = ev.target.closest("[data-open-audit-pin]");
     if (auditBtn) {
       const pin = auditBtn.dataset.openAuditPin;

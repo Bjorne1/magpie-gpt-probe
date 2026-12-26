@@ -877,3 +877,247 @@ describe("Relay Audit (20-probe deep gateway forensics)", async () => {
     }
   });
 });
+
+describe("Per-layer and batch retry", () => {
+  test("retries only L3 in place, preserves L1/L2, recalculates metrics, and supports retrying persisted runs", async () => {
+    const dataDir = makeTempDir();
+    const storage = createStorage(dataDir);
+    let l1Calls = 0;
+    let l2Calls = 0;
+    let l3Calls = 0;
+    let observedL3Protocol = null;
+
+    const makeRunner = () =>
+      createProbeRunner({
+        gatewayUrl: "http://127.0.0.1:1",
+        storage,
+        l1Runner: async () => {
+          l1Calls++;
+          return {
+            status: "ok",
+            protocol: "responses",
+            topP: 1,
+            topPStatus: "ok",
+            audioStatus: "ok",
+            usage: {
+              inputTokens: 100,
+              outputTokens: 20,
+              cachedTokens: 0,
+              uncachedInputTokens: 100,
+              reasoningTokens: 0,
+              totalTokens: 120,
+            },
+            elapsedMs: 1000,
+          };
+        },
+        l2Runner: async () => {
+          l2Calls++;
+          return {
+            status: "ok",
+            rounds: 3,
+            validSamples: 3,
+            usage: {
+              inputTokens: 300,
+              outputTokens: 60,
+              cachedTokens: 0,
+              uncachedInputTokens: 300,
+              reasoningTokens: 0,
+              totalTokens: 360,
+            },
+            elapsedMs: 2000,
+          };
+        },
+        l3Runner: async ({ protocol }) => {
+          l3Calls++;
+          observedL3Protocol = protocol;
+          if (l3Calls === 1) {
+            return { status: "error", error: "Timeout after 150000ms", elapsedMs: 150000 };
+          }
+          return {
+            status: "ok",
+            protocol,
+            html: "<!doctype html><html><body><svg><circle r='5'/></svg></body></html>",
+            stats: { hasSvg: true, hasAnimation: true, svgElements: 1, lineCount: 1 },
+            usage: {
+              inputTokens: 500,
+              outputTokens: 400,
+              cachedTokens: 0,
+              uncachedInputTokens: 500,
+              reasoningTokens: 100,
+              totalTokens: 900,
+            },
+            elapsedMs: 5000,
+          };
+        },
+      });
+
+    const runner1 = makeRunner();
+    const initialRun = await new Promise((resolve) => {
+      const run = runner1.startRun({
+        accounts: [{ pin: "codex/1", provider: "codex", label: "acc1", official: true }],
+        model: "gpt-6.3-astra",
+        protocol: "auto",
+        layers: { l1: true, l2: true, l3: true },
+      });
+      runner1.subscribe(run.id, (ev, data) => {
+        if (ev === "run_done") resolve(data);
+      });
+    });
+
+    expect(initialRun.items[0].verdict).toBe("error");
+    expect(initialRun.items[0].l1.status).toBe("ok");
+    expect(initialRun.items[0].l2.status).toBe("ok");
+    expect(initialRun.items[0].l3.status).toBe("error");
+
+    // Retry only L3 on a fresh runner instance (loaded from persisted storage)
+    const runner2 = makeRunner();
+    const retriedRun = await new Promise((resolve) => {
+      const run = runner2.retryRun(initialRun.id, {
+        targets: [{ pin: "codex/1", layers: ["l3"] }],
+      });
+      runner2.subscribe(run.id, (ev, data) => {
+        if (ev === "run_done") resolve(data);
+      });
+    });
+
+    expect(l1Calls).toBe(1);
+    expect(l2Calls).toBe(1);
+    expect(l3Calls).toBe(2);
+    expect(observedL3Protocol).toBe("responses");
+    expect(retriedRun.id).toBe(initialRun.id);
+    expect(retriedRun.items[0].verdict).toBe("ok");
+    expect(retriedRun.items[0].verdictLabel).toBe("正常");
+    expect(retriedRun.items[0].l3.status).toBe("ok");
+    expect(retriedRun.items[0].usage.totalTokens).toBe(120 + 360 + 900);
+    expect(retriedRun.items[0].elapsedMs).toBe(1000 + 2000 + 5000);
+    expect(storage.getHistory().length).toBe(1);
+    expect(storage.getRunById(initialRun.id)?.items?.[0]?.verdict).toBe("ok");
+  });
+
+  test("HTTP POST /api/probe/:runId/retry retries failed L3 and updates run in place", async () => {
+    let l3Attempt = 0;
+    const mockGateway = http.createServer(async (req, res) => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      if (url.pathname === "/v1/responses") {
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        const content = body.input?.[0]?.content || [];
+        const hasAudio = content.some((p) => p.type === "input_audio");
+        const promptText = content.find((p) => p.type === "input_text")?.text || "";
+        const isL3 = promptText.includes("RETRY_L3_TEST");
+
+        if (isL3) {
+          l3Attempt++;
+          if (l3Attempt === 1) {
+            res.writeHead(504, { "Content-Type": "text/plain" });
+            res.end("Gateway Timeout");
+            return;
+          }
+        }
+
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        const reply = hasAudio
+          ? "A short high-pitched electronic beep."
+          : isL3
+          ? "<!doctype html><html><style>@keyframes spin{to{transform:rotate(1turn)}}</style><body><svg><circle cx='10' cy='10' r='5'/></svg></body></html>"
+          : "OK";
+        res.write(
+          `data: ${JSON.stringify({
+            type: "response.created",
+            response: { model: body.model, top_p: 1.0, service_tier: "default" },
+          })}\n\n`
+        );
+        res.write(
+          `data: ${JSON.stringify({ type: "response.output_text.delta", delta: reply })}\n\n`
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            type: "response.completed",
+            response: {
+              model: body.model,
+              top_p: 1.0,
+              service_tier: "default",
+              usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 },
+            },
+          })}\n\n`
+        );
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise((r) => mockGateway.listen(0, "127.0.0.1", r));
+    const gwPort = mockGateway.address().port;
+
+    const srv = await startProbeServer({
+      port: 0,
+      gatewayUrl: `http://127.0.0.1:${gwPort}`,
+      dataDir: makeTempDir(),
+    });
+
+    try {
+      const started = await fetch(`${srv.url}/api/probe`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          accounts: [{ pin: "codex/acc1", provider: "codex", label: "demo", official: true }],
+          model: "gpt-6.3-astra",
+          protocol: "responses",
+          l12Effort: "low",
+          l3Effort: "medium",
+          l3Prompt: "RETRY_L3_TEST",
+          layers: { l1: true, l2: false, l3: true },
+        }),
+      }).then((r) => r.json());
+
+      // Wait for initial run completion
+      let runState = null;
+      for (let i = 0; i < 40; i++) {
+        await new Promise((r) => setTimeout(r, 40));
+        const polled = await fetch(`${srv.url}/api/probe/${started.runId}`).then((r) => r.json());
+        if (polled.run.status !== "running") {
+          runState = polled.run;
+          break;
+        }
+      }
+      expect(runState.items[0].l1.status).toBe("ok");
+      expect(runState.items[0].l3.status).toBe("error");
+      expect(runState.items[0].verdict).toBe("error");
+
+      // Trigger L3 retry via HTTP
+      const retryRes = await fetch(`${srv.url}/api/probe/${started.runId}/retry`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ targets: [{ pin: "codex/acc1", layers: ["l3"] }] }),
+      });
+      expect(retryRes.status).toBe(200);
+
+      let retriedState = null;
+      for (let i = 0; i < 40; i++) {
+        await new Promise((r) => setTimeout(r, 40));
+        const polled = await fetch(`${srv.url}/api/probe/${started.runId}`).then((r) => r.json());
+        if (polled.run.status !== "running") {
+          retriedState = polled.run;
+          break;
+        }
+      }
+      expect(retriedState.items[0].l1.status).toBe("ok");
+      expect(retriedState.items[0].l3.status).toBe("ok");
+      expect(retriedState.items[0].verdict).toBe("ok");
+
+      // Missing run returns 404
+      const missingRes = await fetch(`${srv.url}/api/probe/not_exists/retry`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ targets: [{ pin: "codex/acc1", layers: ["l3"] }] }),
+      });
+      expect(missingRes.status).toBe(404);
+    } finally {
+      srv.close();
+      mockGateway.close();
+    }
+  });
+});
