@@ -33,6 +33,7 @@
         <button class="btn active-preset" type="button" data-audit-preset="standard">标准体检 (推荐)</button>
         <button class="btn" type="button" data-audit-preset="full">满血终审 (20项)</button>
         <button class="btn btn-danger hidden" type="button" id="auditCancelBtn">■ 停止审计</button>
+        <button class="btn hidden" type="button" id="auditAppendBtn" title="保留当前报告已有结果，将左侧勾选的账号追加审计并合并到当前报告">+ 追加到当前报告</button>
         <button class="btn btn-primary" type="button" id="auditRunBtn">▶ 开始深度审计 (0 账号)</button>
       </div>
     </header>
@@ -268,9 +269,10 @@
       <section class="grid-2">
         <div class="panel">
           <div class="panel-head">
-            <span class="panel-title">1. 选择重点账号（单次最多 3 个，串行执行）</span>
+            <span class="panel-title">1. 选择服务商与账号（串行执行，可多选）</span>
             <div class="head-right">
-              <span class="panel-meta" id="auditSelCount">已选 0 / 上限 3</span>
+              <span class="panel-meta" id="auditSelCount">已选 0</span>
+              <button class="btn btn-xs" type="button" id="auditSelectAllBtn">全选可见</button>
               <button class="btn btn-xs" type="button" id="auditClearSelBtn">清空</button>
             </div>
           </div>
@@ -338,7 +340,7 @@
 
         <div class="tab-panel active" id="auditTabReport">
           <div class="empty-state" id="auditReportContainer">
-            选择左侧 1–3 个重点账号与审计档位后，点击右上角「开始深度审计」发起 20 项中转站取证。
+            选择左侧账号与审计档位后，点击右上角「开始深度审计」发起 20 项中转站取证。
           </div>
         </div>
 

@@ -214,6 +214,20 @@ export function createStorage(dataDir) {
     return getAuditIndex().find((r) => r.id === runId) || null;
   }
 
+  function getAuditContextByModel(model, { limit = 30 } = {}) {
+    const key = normalizeModelKey(model);
+    if (!key) return [];
+    const matched = getAuditIndex()
+      .filter((r) => normalizeModelKey(r.config?.model) === key)
+      .slice(0, Math.max(1, Math.min(100, Number(limit) || 30)));
+    const runs = [];
+    for (const summary of matched) {
+      const full = getAuditRunById(summary.id);
+      if (full) runs.push(full);
+    }
+    return runs;
+  }
+
   function appendAuditRun(run) {
     if (!run || !isSafeRunId(run.id)) {
       throw new Error("Invalid audit run id");
@@ -475,6 +489,7 @@ export function createStorage(dataDir) {
     clearHistory,
     listAuditHistory,
     getAuditRunById,
+    getAuditContextByModel,
     appendAuditRun,
     deleteAuditRun,
     clearAuditHistory,

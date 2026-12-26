@@ -721,7 +721,8 @@ describe("Relay Audit (20-probe deep gateway forensics)", async () => {
 
   test("exposes 7 modules, 3 presets, 20 atomic probes, and accurate token estimation", () => {
     const meta = getRelayAuditMetadata();
-    expect(meta.maxAccounts).toBe(3);
+    expect(meta.maxAccounts).toBe(MAX_AUDIT_ACCOUNTS);
+    expect(meta.maxAccounts).toBeGreaterThanOrEqual(20);
     expect(meta.modules.length).toBe(7);
     expect(meta.catalog.length).toBe(20);
     expect(Object.keys(meta.presets)).toEqual(["fast", "standard", "full"]);
@@ -739,7 +740,7 @@ describe("Relay Audit (20-probe deep gateway forensics)", async () => {
     expect(countTextTokens("Hello GPT-6.3 Astra", "gpt-6.3-astra")).toBeGreaterThan(0);
   });
 
-  test("enforces max 3 accounts limit and runs accounts serially with X-Magpie-Account header", async () => {
+  test("supports 4+ accounts serially, enforces safety cap, and appends accounts in place", async () => {
     const storage = createStorage(makeTempDir());
     const observedCalls = [];
 
@@ -810,22 +811,28 @@ describe("Relay Audit (20-probe deep gateway forensics)", async () => {
       },
     });
 
-    // Exceeding max accounts must throw
+    // Exceeding safety cap must throw
+    const tooMany = Array.from({ length: MAX_AUDIT_ACCOUNTS + 1 }, (_, i) => ({
+      pin: `a/${i + 1}`,
+      provider: "a",
+      label: String(i + 1),
+    }));
     expect(() =>
       runner.startAudit({
-        accounts: [
-          { pin: "a/1", provider: "a", label: "1" },
-          { pin: "a/2", provider: "a", label: "2" },
-          { pin: "a/3", provider: "a", label: "3" },
-          { pin: "a/4", provider: "a", label: "4" },
-        ],
+        accounts: tooMany,
         model: "gpt-6.3-astra",
       })
     ).toThrow(`最多选择 ${MAX_AUDIT_ACCOUNTS} 个账号`);
 
-    const done = new Promise((resolve) => {
+    // 4 accounts in a single audit run must succeed serially
+    const done4 = new Promise((resolve) => {
       const run = runner.startAudit({
-        accounts: [{ pin: "jws/k1", provider: "jws", label: "k1" }],
+        accounts: [
+          { pin: "jws/k1", provider: "jws", label: "k1" },
+          { pin: "jws/k2", provider: "jws", label: "k2" },
+          { pin: "jws/k3", provider: "jws", label: "k3" },
+          { pin: "jws/k4", provider: "jws", label: "k4" },
+        ],
         model: "gpt-6.3-astra",
         preset: "fast",
       });
@@ -834,18 +841,36 @@ describe("Relay Audit (20-probe deep gateway forensics)", async () => {
       });
     });
 
-    const finalRun = await done;
+    const finalRun = await done4;
     expect(finalRun.status).toBe("done");
-    expect(observedCalls.length).toBe(1);
+    expect(finalRun.items.length).toBe(4);
+    expect(observedCalls.length).toBe(4);
     expect(observedCalls[0].model).toBe("jws/gpt-6.3-astra");
     expect(observedCalls[0].pinHeader).toBe("jws/k1");
+    expect(observedCalls[3].pinHeader).toBe("jws/k4");
     expect(observedCalls[0].magpieGatewayMode).toBe(true);
     expect(finalRun.items[0].score).toBeGreaterThanOrEqual(95);
     expect(finalRun.items[0].grade).toBe("S");
 
-    const md = buildAuditMarkdown(finalRun);
+    // Append a 5th account in place without re-running the first 4
+    const appendedRun = await new Promise((resolve) => {
+      const run = runner.appendAudit(finalRun.id, {
+        accounts: [{ pin: "codex/main", provider: "codex", label: "main", official: true }],
+      });
+      runner.subscribe(run.id, (ev, data) => {
+        if (ev === "run_done") resolve(data);
+      });
+    });
+    expect(appendedRun.id).toBe(finalRun.id);
+    expect(appendedRun.items.length).toBe(5);
+    expect(observedCalls.length).toBe(5);
+    expect(observedCalls[4].pinHeader).toBe("codex/main");
+    expect(storage.getAuditRunById(finalRun.id)?.items?.length).toBe(5);
+
+    const md = buildAuditMarkdown(appendedRun);
     expect(md).toContain("深度网关审计报告");
     expect(md).toContain("jws / k1");
+    expect(md).toContain("codex / main");
     expect(md).toContain("100 / 100");
 
     // Stored in independent audit history
@@ -857,7 +882,7 @@ describe("Relay Audit (20-probe deep gateway forensics)", async () => {
     expect(storage.listAuditHistory().length).toBe(0);
   });
 
-  test("server exposes relay-audit asset, bootstrap metadata, and endpoints", async () => {
+  test("server exposes relay-audit asset, bootstrap metadata, context peers, and merged markdown", async () => {
     const srv = await startProbeServer({
       port: 0,
       gatewayUrl: "http://127.0.0.1:1",
@@ -871,10 +896,96 @@ describe("Relay Audit (20-probe deep gateway forensics)", async () => {
       const metaRes = await fetch(`${srv.url}/api/relay-audit/meta`).then((r) => r.json());
       expect(metaRes.catalog.length).toBe(20);
       expect(metaRes.modules.length).toBe(7);
+      expect(metaRes.maxAccounts).toBe(MAX_AUDIT_ACCOUNTS);
 
       const bootRes = await fetch(`${srv.url}/api/bootstrap`).then((r) => r.json());
-      expect(bootRes.relayAudit.meta.maxAccounts).toBe(3);
+      expect(bootRes.relayAudit.meta.maxAccounts).toBe(MAX_AUDIT_ACCOUNTS);
       expect(Array.isArray(bootRes.relayAudit.history)).toBe(true);
+
+      // Seed two persisted audit runs for the same model and one for a different model
+      const makeStubReport = (score) => ({
+        score,
+        grade: score >= 94 ? "S" : "A",
+        gradeLabel: "优秀",
+        verdictDetail: { authenticityLabel: "真模型", channelLabel: "直连" },
+        categories: [],
+        riskFlags: [],
+        highlights: [],
+        deductions: [],
+        atomicProbes: [],
+        ledger: { totalRequests: 5, totalPromptTokensReported: 100, totalCompletionTokensReported: 50, overallTokenRatio: 1.0 },
+        highlightsDetail: {},
+      });
+      srv.storage.appendAuditRun({
+        id: "audit_old_peer",
+        kind: "relay_audit",
+        createdAt: "2026-12-25T10:00:00.000Z",
+        status: "done",
+        config: { model: "gpt-6.3-astra", preset: "standard", modules: ["stream_ttft"] },
+        items: [
+          {
+            pin: "vendor-old/k4",
+            provider: "vendor-old",
+            label: "k4",
+            official: false,
+            status: "done",
+            score: 96,
+            grade: "S",
+            report: makeStubReport(96),
+          },
+        ],
+      });
+      srv.storage.appendAuditRun({
+        id: "audit_other_model",
+        kind: "relay_audit",
+        createdAt: "2026-12-25T11:00:00.000Z",
+        status: "done",
+        config: { model: "gpt-6.2-sol", preset: "standard", modules: ["stream_ttft"] },
+        items: [
+          {
+            pin: "vendor-sol/k1",
+            provider: "vendor-sol",
+            label: "k1",
+            official: false,
+            status: "done",
+            score: 90,
+            grade: "A",
+            report: makeStubReport(90),
+          },
+        ],
+      });
+      srv.storage.appendAuditRun({
+        id: "audit_current",
+        kind: "relay_audit",
+        createdAt: "2026-12-26T10:00:00.000Z",
+        status: "done",
+        config: { model: "gpt-6.3-astra", preset: "standard", modules: ["stream_ttft"] },
+        items: [
+          {
+            pin: "codex/main",
+            provider: "codex",
+            label: "main",
+            official: true,
+            status: "done",
+            score: 100,
+            grade: "S",
+            report: makeStubReport(100),
+          },
+        ],
+      });
+
+      const ctxRes = await fetch(
+        `${srv.url}/api/relay-audit/context?model=gpt-6.3-astra&excludeRunId=audit_current`
+      ).then((r) => r.json());
+      expect(ctxRes.peers.length).toBe(1);
+      expect(ctxRes.peers[0].item.pin).toBe("vendor-old/k4");
+      expect(ctxRes.peers[0].sourceRunId).toBe("audit_old_peer");
+
+      const mdRes = await fetch(
+        `${srv.url}/api/relay-audit/audit_current/markdown?extraPins=${encodeURIComponent("vendor-old/k4")}`
+      ).then((r) => r.json());
+      expect(mdRes.markdown).toContain("codex / main");
+      expect(mdRes.markdown).toContain("vendor-old / k4");
     } finally {
       srv.close();
     }

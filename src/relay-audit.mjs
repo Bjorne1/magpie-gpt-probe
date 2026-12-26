@@ -5,7 +5,7 @@ import { ATOMIC_PROBE_CATALOG, planInspection } from "./relay/probe-plan.mjs";
 import { ATOMIC_CATEGORIES, executeFullInspection } from "./relay/probes.mjs";
 import { evaluateInspectionReport } from "./relay/scoring.mjs";
 
-export const MAX_AUDIT_ACCOUNTS = 3;
+export const MAX_AUDIT_ACCOUNTS = 20;
 
 export const RELAY_AUDIT_MODULES = [
   {
@@ -365,13 +365,34 @@ export function createRelayAuditRunner({
     }
   }
 
+  function createAuditItem(acct) {
+    return {
+      pin: acct.pin,
+      provider: acct.provider,
+      providerName: acct.providerName || acct.provider,
+      label: acct.label || acct.id || acct.pin,
+      official: Boolean(acct.official),
+      kind: acct.kind || "key",
+      status: "queued",
+      progressText: "排队等待中…",
+      completedProbes: 0,
+      totalProbes: 0,
+      liveProbes: [],
+      score: null,
+      grade: null,
+      report: null,
+      error: null,
+      elapsedMs: 0,
+    };
+  }
+
   function startAudit(params) {
     const accounts = Array.isArray(params.accounts) ? params.accounts : [];
     if (accounts.length === 0) {
       throw new Error("请至少选择一个服务商账号");
     }
     if (accounts.length > MAX_AUDIT_ACCOUNTS) {
-      throw new Error(`深度网关审计单次最多选择 ${MAX_AUDIT_ACCOUNTS} 个账号（避免高并发风控与过量消耗 Token）`);
+      throw new Error(`深度网关审计单次最多选择 ${MAX_AUDIT_ACCOUNTS} 个账号（串行执行，避免单次耗时过长与过量消耗 Token）`);
     }
 
     const model = String(params.model || "").trim();
@@ -418,31 +439,14 @@ export function createRelayAuditRunner({
         concurrency,
         cacheRounds,
       },
-      items: accounts.map((acct) => ({
-        pin: acct.pin,
-        provider: acct.provider,
-        providerName: acct.providerName || acct.provider,
-        label: acct.label || acct.id || acct.pin,
-        official: Boolean(acct.official),
-        kind: acct.kind || "key",
-        status: "queued",
-        progressText: "排队等待中…",
-        completedProbes: 0,
-        totalProbes: 0,
-        liveProbes: [],
-        score: null,
-        grade: null,
-        report: null,
-        error: null,
-        elapsedMs: 0,
-      })),
+      items: accounts.map((acct) => createAuditItem(acct)),
     };
 
     const controller = new AbortController();
     const entry = { run, controller, listeners: new Set() };
     activeRuns.set(runId, entry);
 
-    executeAuditRun(entry).catch((err) => {
+    executeAuditRun(entry, run.items).catch((err) => {
       run.status = controller.signal.aborted ? "cancelled" : "done";
       run.error = String(err?.message || err);
       run.finishedAt = new Date().toISOString();
@@ -453,7 +457,81 @@ export function createRelayAuditRunner({
     return run;
   }
 
-  async function executeAuditRun(entry) {
+  function appendAudit(runId, params = {}) {
+    const existingEntry = activeRuns.get(runId);
+    if (existingEntry && existingEntry.run.status === "running") {
+      const err = new Error("当前深度审计正在运行中，请等待完成或先停止后再追加账号");
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const baseRun = existingEntry?.run || storage?.getAuditRunById?.(runId);
+    if (!baseRun) {
+      const err = new Error("未找到对应的深度审计报告");
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const accounts = Array.isArray(params.accounts) ? params.accounts : [];
+    if (accounts.length === 0) {
+      const err = new Error("请至少选择一个要追加的服务商账号");
+      err.statusCode = 400;
+      throw err;
+    }
+
+    // Clone persisted run so we mutate cleanly
+    const run = existingEntry ? existingEntry.run : structuredClone(baseRun);
+    if (!Array.isArray(run.items)) run.items = [];
+
+    const targets = [];
+    for (const acct of accounts) {
+      if (!acct?.pin) continue;
+      const freshItem = createAuditItem(acct);
+      const idx = run.items.findIndex((it) => it.pin === acct.pin);
+      if (idx >= 0) {
+        run.items[idx] = freshItem;
+      } else {
+        run.items.push(freshItem);
+      }
+      targets.push(freshItem);
+    }
+
+    if (targets.length === 0) {
+      const err = new Error("没有可追加的有效账号");
+      err.statusCode = 400;
+      throw err;
+    }
+
+    if (targets.length > MAX_AUDIT_ACCOUNTS) {
+      const err = new Error(`单次最多追加 ${MAX_AUDIT_ACCOUNTS} 个账号`);
+      err.statusCode = 400;
+      throw err;
+    }
+
+    run.status = "running";
+    run.finishedAt = null;
+    run.error = null;
+
+    const controller = new AbortController();
+    const entry = {
+      run,
+      controller,
+      listeners: existingEntry?.listeners || new Set(),
+    };
+    activeRuns.set(runId, entry);
+
+    executeAuditRun(entry, targets).catch((err) => {
+      run.status = controller.signal.aborted ? "cancelled" : "done";
+      run.error = String(err?.message || err);
+      run.finishedAt = new Date().toISOString();
+      storage?.appendAuditRun?.(run);
+      emit(runId, "run_done", run);
+    });
+
+    return run;
+  }
+
+  async function executeAuditRun(entry, targetItems = entry.run.items) {
     const { run, controller } = entry;
     const { signal } = controller;
     const { model, preset, modules, includeAudio, reasoningEffort, concurrency, cacheRounds } =
@@ -462,7 +540,7 @@ export function createRelayAuditRunner({
     const endpoints = buildMagpieEndpoints(gatewayUrl);
 
     // Always run accounts serially to avoid multiplying concurrency across accounts
-    for (const item of run.items) {
+    for (const item of targetItems) {
       if (signal.aborted) {
         item.status = "cancelled";
         item.progressText = "已取消";
@@ -610,6 +688,7 @@ export function createRelayAuditRunner({
 
   return {
     startAudit,
+    appendAudit,
     getAuditRun,
     subscribe,
     cancelAudit,

@@ -1,5 +1,5 @@
 (() => {
-  const MAX_ACCOUNTS = 3;
+  const DEFAULT_MAX_ACCOUNTS = 20;
 
   const state = {
     meta: null,
@@ -21,6 +21,9 @@
     includeAudio: true,
     currentRun: null,
     history: [],
+    historyPeers: [],
+    historyPeersKey: "",
+    mergedPeerPins: new Set(),
     eventSource: null,
     activeSubTab: "report",
     excludedDeductions: new Set(),
@@ -29,6 +32,17 @@
     api: null,
     showError: null,
   };
+
+  function getMaxAccounts() {
+    return Number(state.meta?.maxAccounts) || DEFAULT_MAX_ACCOUNTS;
+  }
+
+  function normalizeModelKey(model) {
+    return String(model || "")
+      .trim()
+      .toLowerCase()
+      .replace(/^[^/]+\//, "");
+  }
 
   const $ = (id) => document.getElementById(id);
   let el = {};
@@ -116,16 +130,22 @@
       hi += 320;
     }
 
+    const n = state.selectedPins.size;
+    const maxAccounts = getMaxAccounts();
     if (el.estMeta) {
-      el.estMeta.textContent =
-        state.selectedModules.size === 0
-          ? "请至少勾选 1 个审计模块"
-          : `约 ${reqs} 次请求 · 预估 ~${lo.toLocaleString()}–${hi.toLocaleString()} tok / 账号`;
+      if (state.selectedModules.size === 0) {
+        el.estMeta.textContent = "请至少勾选 1 个审计模块";
+      } else if (n > 1) {
+        el.estMeta.textContent = `约 ${reqs} 次请求 · ~${lo.toLocaleString()}–${hi.toLocaleString()} tok/账号（${n} 账号合计 ~${(
+          lo * n
+        ).toLocaleString()}–${(hi * n).toLocaleString()} tok）`;
+      } else {
+        el.estMeta.textContent = `约 ${reqs} 次请求 · 预估 ~${lo.toLocaleString()}–${hi.toLocaleString()} tok / 账号`;
+      }
     }
 
-    const n = state.selectedPins.size;
     if (el.selCount) {
-      el.selCount.textContent = `已选 ${n} / 上限 ${MAX_ACCOUNTS}`;
+      el.selCount.textContent = n >= maxAccounts ? `已选 ${n} / 上限 ${maxAccounts}` : `已选 ${n}`;
     }
 
     const running = state.currentRun?.status === "running";
@@ -135,6 +155,34 @@
     }
     if (el.cancelBtn) {
       el.cancelBtn.classList.toggle("hidden", !running);
+    }
+
+    if (el.appendBtn) {
+      const cur = state.currentRun;
+      const curModelKey = normalizeModelKey(cur?.config?.model);
+      const inputModelKey = normalizeModelKey(el.modelInput?.value);
+      const canAppend =
+        !running &&
+        Boolean(cur?.id && cur.items?.length) &&
+        n > 0 &&
+        (!inputModelKey || !curModelKey || curModelKey === inputModelKey);
+      el.appendBtn.classList.toggle("hidden", !canAppend);
+      if (canAppend) {
+        const existingPins = new Set((cur.items || []).map((it) => it.pin));
+        let newCount = 0;
+        let existingCount = 0;
+        for (const pin of state.selectedPins) {
+          if (existingPins.has(pin)) existingCount++;
+          else newCount++;
+        }
+        if (newCount > 0 && existingCount === 0) {
+          el.appendBtn.textContent = `+ 追加到当前报告 (${newCount} 账号)`;
+        } else if (newCount > 0 && existingCount > 0) {
+          el.appendBtn.textContent = `+ 追加/重测到当前报告 (${n} 账号)`;
+        } else {
+          el.appendBtn.textContent = `↻ 重测并更新当前报告 (${existingCount} 账号)`;
+        }
+      }
     }
   }
 
@@ -170,9 +218,10 @@
       parts.push(
         `<div class="provider-group-label"><span>${esc(provider)} · ${isOff ? "官方订阅" : "第三方/Key"}</span><span>${list.length} 账号</span></div>`
       );
+      const maxAccounts = getMaxAccounts();
       for (const a of list) {
         const checked = state.selectedPins.has(a.pin);
-        const disabled = !checked && state.selectedPins.size >= MAX_ACCOUNTS;
+        const disabled = !checked && state.selectedPins.size >= maxAccounts;
         parts.push(`
           <label class="acct-row ${checked ? "selected" : ""} ${a.on ? "" : "disabled-acct"} ${disabled ? "audit-limit-dim" : ""}">
             <input type="checkbox" data-audit-pin="${esc(a.pin)}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}>
@@ -300,16 +349,77 @@
     };
   }
 
-  function syncRunComparisonDefaults(run) {
-    const runId = run?.id || null;
+  function getAvailableHistoryPeers(run) {
+    if (!run?.items) return [];
+    const currentPins = new Set(run.items.map((it) => it.pin));
+    return (state.historyPeers || []).filter(
+      (p) => p?.item?.pin && p.item.report && !currentPins.has(p.item.pin)
+    );
+  }
+
+  function getEffectiveRun(run) {
+    if (!run) return null;
+    const availablePeers = getAvailableHistoryPeers(run);
+    if (availablePeers.length === 0 || state.mergedPeerPins.size === 0) {
+      return run;
+    }
+    const mergedItems = [...(run.items || [])];
+    for (const p of availablePeers) {
+      if (state.mergedPeerPins.has(p.item.pin)) {
+        mergedItems.push({
+          ...p.item,
+          _historyMeta: {
+            sourceRunId: p.sourceRunId,
+            sourceCreatedAt: p.sourceCreatedAt,
+            sourcePreset: p.sourcePreset,
+          },
+        });
+      }
+    }
+    return { ...run, items: mergedItems };
+  }
+
+  async function refreshHistoryPeers(run, { force = false } = {}) {
+    const model = run?.config?.model || "";
+    const runId = run?.id || "";
+    if (!model || !runId) {
+      state.historyPeers = [];
+      state.historyPeersKey = "";
+      return;
+    }
+    const key = `${runId}|${normalizeModelKey(model)}`;
+    if (!force && state.historyPeersKey === key) return;
+    state.historyPeersKey = key;
+    const res = await state
+      .api(
+        `/relay-audit/context?model=${encodeURIComponent(model)}&excludeRunId=${encodeURIComponent(
+          runId
+        )}`
+      )
+      .catch(() => null);
+    if (state.historyPeersKey !== key) return;
+    state.historyPeers = Array.isArray(res?.peers) ? res.peers : [];
+    // Prune merged pins that are no longer available
+    const availSet = new Set(getAvailableHistoryPeers(state.currentRun).map((p) => p.item.pin));
+    for (const pin of [...state.mergedPeerPins]) {
+      if (!availSet.has(pin)) state.mergedPeerPins.delete(pin);
+    }
+    if (state.currentRun?.id === runId) {
+      renderReport(state.currentRun, { skipPeerFetch: true });
+    }
+  }
+
+  function syncRunComparisonDefaults(effectiveRun) {
+    const runId = effectiveRun?.id || null;
     if (runId !== state.lastRunId) {
       state.lastRunId = runId;
       state.excludedDeductions = new Set();
-      const items = run?.items || [];
+      state.mergedPeerPins = new Set();
+      const items = effectiveRun?.items || [];
       const official = items.find((i) => i.official);
       state.baselinePin = official ? official.pin : null;
-    } else if (state.baselinePin && !(run?.items || []).some((i) => i.pin === state.baselinePin)) {
-      const official = (run?.items || []).find((i) => i.official);
+    } else if (state.baselinePin && !(effectiveRun?.items || []).some((i) => i.pin === state.baselinePin)) {
+      const official = (effectiveRun?.items || []).find((i) => i.official);
       state.baselinePin = official ? official.pin : null;
     }
   }
@@ -350,10 +460,52 @@
     return `<div class="cell-sub ${cls}">${sign}${formatted}${suffix}</div>`;
   }
 
-  function renderAuditSummaryTable(run) {
-    const items = run?.items || [];
+  function renderAuditSummaryTable(effectiveRun, rawRun) {
+    const items = effectiveRun?.items || [];
     const doneItems = items.filter((i) => i.report);
     if (doneItems.length === 0) return "";
+
+    const availablePeers = getAvailableHistoryPeers(rawRun || effectiveRun);
+    const mergedCount = availablePeers.filter((p) => state.mergedPeerPins.has(p.item.pin)).length;
+    const unmergedCount = availablePeers.length - mergedCount;
+
+    const historyPeerBarHtml =
+      availablePeers.length > 0
+        ? `
+          <div class="audit-filter-bar audit-peer-bar">
+            <span class="audit-filter-label">跨历史合并对比（同模型 ${esc(
+              effectiveRun.config?.model || ""
+            )}）：</span>
+            <div class="audit-filter-chips">
+              ${availablePeers
+                .map((p) => {
+                  const it = p.item;
+                  const isMerged = state.mergedPeerPins.has(it.pin);
+                  const scoreTag = it.grade ? `${it.score}分(${it.grade})` : "";
+                  const timeTag = formatShortTime(p.sourceCreatedAt);
+                  return `<button type="button" class="chip-toggle ${
+                    isMerged ? "on" : ""
+                  }" data-toggle-history-peer="${esc(it.pin)}" title="${
+                    isMerged ? "点击移出当前对比" : "点击将该历史审计结果并入当前对比表"
+                  }">${isMerged ? "已并入: " : "+ "}${esc(it.provider)} / ${esc(it.label)}${
+                    scoreTag ? ` · ${esc(scoreTag)}` : ""
+                  }${timeTag ? ` · ${esc(timeTag)}` : ""}</button>`;
+                })
+                .join("")}
+              ${
+                unmergedCount > 0
+                  ? `<button type="button" class="btn btn-xs" data-merge-all-peers="1">一键并入全部 (+${unmergedCount})</button>`
+                  : ""
+              }
+              ${
+                mergedCount > 0
+                  ? `<button type="button" class="btn btn-xs" data-clear-merged-peers="1">清空并入</button>`
+                  : ""
+              }
+            </div>
+          </div>
+        `
+        : "";
 
     const baselineItem = state.baselinePin
       ? doneItems.find((i) => i.pin === state.baselinePin) || null
@@ -491,6 +643,13 @@
               <div class="analysis-provider">
                 <strong>${esc(item.provider)} / ${esc(item.label)}</strong>
                 <span class="badge ${item.official ? "b-official" : "b-third"}">${item.official ? "官方" : "第三方"}</span>
+                ${
+                  item._historyMeta
+                    ? `<span class="badge b-info" title="来自历史审计 ${esc(
+                        item._historyMeta.sourceRunId
+                      )}">历史 ${esc(formatShortTime(item._historyMeta.sourceCreatedAt))}</span>`
+                    : ""
+                }
                 ${isBase ? `<span class="badge b-official">对照基准</span>` : ""}
               </div>
             </td>
@@ -523,7 +682,12 @@
         <div class="analysis-head">
           <div class="analysis-title">
             <span>横向对比总览</span>
-            <span class="pill-subtle">${esc(run.config?.model || "")} · ${doneItems.length}/${items.length} 完成</span>
+            <span class="pill-subtle">${esc(effectiveRun.config?.model || "")} · ${doneItems.length}/${items.length} 完成</span>
+            ${
+              mergedCount > 0
+                ? `<span class="badge b-info">含 ${mergedCount} 个历史合并账号</span>`
+                : ""
+            }
             ${
               state.excludedDeductions.size > 0
                 ? `<span class="badge b-info">已剔除 ${state.excludedDeductions.size} 项共性扣分</span>`
@@ -537,6 +701,7 @@
             </label>
           </div>
         </div>
+        ${historyPeerBarHtml}
         ${deductionFilterHtml}
         <div class="analysis-table-wrap">
           <table class="analysis-table audit-cmp-table">
@@ -687,6 +852,13 @@
             <div class="res-id">
               <strong>${esc(item.provider)} / ${esc(item.label)}</strong>
               <span class="badge ${item.official ? "b-official" : "b-third"}">${item.official ? "官方" : "第三方"}</span>
+              ${
+                item._historyMeta
+                  ? `<span class="badge b-info" title="来自历史审计 ${esc(
+                      item._historyMeta.sourceRunId
+                    )}">历史 ${esc(formatShortTime(item._historyMeta.sourceCreatedAt))}</span>`
+                  : ""
+              }
               ${isBase ? `<span class="badge b-official">对照基准</span>` : ""}
               <span class="mono" style="color:var(--muted-fg)">${esc(run.config?.model || "")}</span>
               <span class="badge ${core.cls}">${esc(core.text)}</span>
@@ -741,30 +913,38 @@
     `;
   }
 
-  function renderReport(run) {
+  function renderReport(run, { skipPeerFetch = false } = {}) {
     if (!el.reportContainer) return;
     const hasRun = Boolean(run && run.items?.length);
     el.exportMdBtn?.classList.toggle("hidden", !hasRun || run.status === "running");
     el.exportJsonBtn?.classList.toggle("hidden", !hasRun || run.status === "running");
 
     if (!hasRun) {
-      el.reportContainer.innerHTML = `<div class="empty-state">选择左侧 1–3 个重点账号与审计档位后，点击「开始深度审计」发起 20 项中转站取证。</div>`;
+      el.reportContainer.innerHTML = `<div class="empty-state">选择左侧账号与审计档位后，点击「开始深度审计」发起 20 项中转站取证。</div>`;
       if (el.runMeta) el.runMeta.textContent = "尚未运行深度审计";
       return;
     }
 
+    syncRunComparisonDefaults(run);
+    if (!skipPeerFetch) {
+      refreshHistoryPeers(run);
+    }
+
+    const effectiveRun = getEffectiveRun(run);
     const doneCount = run.items.filter((i) => i.status === "done" || i.status === "error" || i.status === "cancelled").length;
+    const extraCount = (effectiveRun.items?.length || 0) - (run.items?.length || 0);
     if (el.runMeta) {
       el.runMeta.textContent =
         run.status === "running"
           ? `审计中 (${doneCount}/${run.items.length}) · 模型 ${run.config?.model}`
-          : `已完成 · 模型 ${run.config?.model} · ${new Date(run.createdAt).toLocaleTimeString()}`;
+          : `已完成 (${run.items.length} 账号${extraCount > 0 ? ` + ${extraCount} 历史并入` : ""}) · 模型 ${
+              run.config?.model
+            } · ${new Date(run.createdAt).toLocaleTimeString()}`;
     }
 
-    syncRunComparisonDefaults(run);
-    const summaryHtml = renderAuditSummaryTable(run);
-    el.reportContainer.innerHTML = `${summaryHtml}<div class="audit-cards">${run.items
-      .map((item) => renderAuditItemCard(item, run))
+    const summaryHtml = renderAuditSummaryTable(effectiveRun, run);
+    el.reportContainer.innerHTML = `${summaryHtml}<div class="audit-cards">${effectiveRun.items
+      .map((item) => renderAuditItemCard(item, effectiveRun))
       .join("")}</div>`;
   }
 
@@ -873,7 +1053,8 @@
         state.currentRun = JSON.parse(ev.data);
       } catch {}
       closeStream();
-      renderReport(state.currentRun);
+      renderReport(state.currentRun, { skipPeerFetch: true });
+      refreshHistoryPeers(state.currentRun, { force: true });
       updateEstimateAndButtons();
       refreshHistory();
     });
@@ -887,12 +1068,13 @@
   async function startAudit() {
     state.showError?.("");
     const chosen = state.accounts.filter((a) => state.selectedPins.has(a.pin));
+    const maxAccounts = getMaxAccounts();
     if (chosen.length === 0) {
       state.showError?.("请先在左侧选择至少 1 个服务商账号");
       return;
     }
-    if (chosen.length > MAX_ACCOUNTS) {
-      state.showError?.(`深度审计单次最多选择 ${MAX_ACCOUNTS} 个账号`);
+    if (chosen.length > maxAccounts) {
+      state.showError?.(`深度审计单次最多选择 ${maxAccounts} 个账号`);
       return;
     }
     const model = el.modelInput?.value.trim() || "";
@@ -923,6 +1105,40 @@
     }
   }
 
+  async function appendToCurrentAudit() {
+    state.showError?.("");
+    if (!state.currentRun?.id) return;
+    const chosen = state.accounts.filter((a) => state.selectedPins.has(a.pin));
+    const maxAccounts = getMaxAccounts();
+    if (chosen.length === 0) {
+      state.showError?.("请先在左侧勾选要追加的账号");
+      return;
+    }
+    if (chosen.length > maxAccounts) {
+      state.showError?.(`单次最多追加 ${maxAccounts} 个账号`);
+      return;
+    }
+
+    try {
+      const res = await state.api(
+        `/relay-audit/${encodeURIComponent(state.currentRun.id)}/append`,
+        {
+          method: "POST",
+          body: JSON.stringify({ accounts: chosen }),
+        }
+      );
+      state.currentRun = res.run;
+      // Remove appended pins from temporary history merge set since they are now part of currentRun
+      for (const a of chosen) state.mergedPeerPins.delete(a.pin);
+      switchSubTab("report");
+      renderReport(state.currentRun, { skipPeerFetch: true });
+      updateEstimateAndButtons();
+      subscribeRun(res.runId);
+    } catch (err) {
+      state.showError?.(`追加审计失败: ${err.message}`);
+    }
+  }
+
   function bindEvents() {
     el.searchInput?.addEventListener("input", () => {
       state.search = el.searchInput.value;
@@ -947,6 +1163,16 @@
       renderAccounts();
     });
 
+    el.selectAllBtn?.addEventListener("click", () => {
+      const maxAccounts = getMaxAccounts();
+      const visible = getVisibleAccounts();
+      for (const a of visible) {
+        if (state.selectedPins.size >= maxAccounts) break;
+        state.selectedPins.add(a.pin);
+      }
+      renderAccounts();
+    });
+
     el.clearSelBtn?.addEventListener("click", () => {
       state.selectedPins.clear();
       renderAccounts();
@@ -956,8 +1182,9 @@
       const cb = ev.target.closest("input[data-audit-pin]");
       if (!cb) return;
       const pin = cb.dataset.auditPin;
+      const maxAccounts = getMaxAccounts();
       if (cb.checked) {
-        if (state.selectedPins.size >= MAX_ACCOUNTS) {
+        if (state.selectedPins.size >= maxAccounts) {
           cb.checked = false;
           return;
         }
@@ -996,6 +1223,7 @@
     });
 
     el.runBtn?.addEventListener("click", startAudit);
+    el.appendBtn?.addEventListener("click", appendToCurrentAudit);
 
     el.cancelBtn?.addEventListener("click", async () => {
       if (!state.currentRun?.id) return;
@@ -1011,8 +1239,12 @@
     el.exportMdBtn?.addEventListener("click", async () => {
       if (!state.currentRun?.id) return;
       try {
+        const extraPins = [...state.mergedPeerPins].filter(Boolean);
+        const qs = extraPins.length
+          ? `?extraPins=${encodeURIComponent(extraPins.join(","))}`
+          : "";
         const res = await state.api(
-          `/relay-audit/${encodeURIComponent(state.currentRun.id)}/markdown`
+          `/relay-audit/${encodeURIComponent(state.currentRun.id)}/markdown${qs}`
         );
         downloadFile(res.markdown, res.filename || "relay-audit.md", "text/markdown;charset=utf-8");
       } catch (err) {
@@ -1022,8 +1254,9 @@
 
     el.exportJsonBtn?.addEventListener("click", () => {
       if (!state.currentRun) return;
+      const effectiveRun = getEffectiveRun(state.currentRun);
       const name = `${state.currentRun.id || "relay-audit"}.json`;
-      downloadFile(JSON.stringify(state.currentRun, null, 2), name, "application/json;charset=utf-8");
+      downloadFile(JSON.stringify(effectiveRun, null, 2), name, "application/json;charset=utf-8");
     });
 
     el.historyContainer?.addEventListener("click", async (ev) => {
@@ -1046,6 +1279,7 @@
         if (detail?.run) {
           state.currentRun = detail.run;
           renderReport(state.currentRun);
+          updateEstimateAndButtons();
           switchSubTab("report");
         }
       } catch (err) {
@@ -1054,6 +1288,36 @@
     });
 
     el.reportContainer?.addEventListener("click", (ev) => {
+      const peerBtn = ev.target.closest("[data-toggle-history-peer]");
+      if (peerBtn) {
+        ev.stopPropagation();
+        const pin = peerBtn.dataset.toggleHistoryPeer;
+        if (pin) {
+          if (state.mergedPeerPins.has(pin)) state.mergedPeerPins.delete(pin);
+          else state.mergedPeerPins.add(pin);
+          renderReport(state.currentRun, { skipPeerFetch: true });
+        }
+        return;
+      }
+
+      const mergeAllBtn = ev.target.closest("[data-merge-all-peers]");
+      if (mergeAllBtn) {
+        ev.stopPropagation();
+        for (const p of getAvailableHistoryPeers(state.currentRun)) {
+          state.mergedPeerPins.add(p.item.pin);
+        }
+        renderReport(state.currentRun, { skipPeerFetch: true });
+        return;
+      }
+
+      const clearPeersBtn = ev.target.closest("[data-clear-merged-peers]");
+      if (clearPeersBtn) {
+        ev.stopPropagation();
+        state.mergedPeerPins.clear();
+        renderReport(state.currentRun, { skipPeerFetch: true });
+        return;
+      }
+
       const toggleBtn = ev.target.closest("[data-toggle-deduction]");
       if (toggleBtn) {
         ev.stopPropagation();
@@ -1061,7 +1325,7 @@
         if (cat) {
           if (state.excludedDeductions.has(cat)) state.excludedDeductions.delete(cat);
           else state.excludedDeductions.add(cat);
-          renderReport(state.currentRun);
+          renderReport(state.currentRun, { skipPeerFetch: true });
         }
         return;
       }
@@ -1069,11 +1333,12 @@
       const commonBtn = ev.target.closest("[data-exclude-baseline-common]");
       if (commonBtn) {
         ev.stopPropagation();
-        const baseItem = (state.currentRun?.items || []).find((i) => i.pin === state.baselinePin);
+        const effectiveRun = getEffectiveRun(state.currentRun);
+        const baseItem = (effectiveRun?.items || []).find((i) => i.pin === state.baselinePin);
         for (const d of baseItem?.report?.deductions || []) {
           state.excludedDeductions.add(d.category);
         }
-        renderReport(state.currentRun);
+        renderReport(state.currentRun, { skipPeerFetch: true });
         return;
       }
 
@@ -1081,7 +1346,7 @@
       if (resetBtn) {
         ev.stopPropagation();
         state.excludedDeductions.clear();
-        renderReport(state.currentRun);
+        renderReport(state.currentRun, { skipPeerFetch: true });
         return;
       }
 
@@ -1105,14 +1370,17 @@
       const sel = ev.target.closest("select[data-audit-baseline-select]");
       if (!sel) return;
       state.baselinePin = sel.value || null;
-      renderReport(state.currentRun);
+      renderReport(state.currentRun, { skipPeerFetch: true });
     });
 
     el.clearHistoryBtn?.addEventListener("click", async () => {
       if (!window.confirm(`确定清空全部 ${state.history.length} 条深度审计记录吗？`)) return;
       await state.api("/relay-audit/history", { method: "DELETE" }).catch(() => {});
       state.history = [];
+      state.historyPeers = [];
+      state.mergedPeerPins.clear();
       renderHistory();
+      renderReport(state.currentRun, { skipPeerFetch: true });
     });
   }
 
@@ -1126,8 +1394,10 @@
 
     el = {
       runBtn: $("auditRunBtn"),
+      appendBtn: $("auditAppendBtn"),
       cancelBtn: $("auditCancelBtn"),
       selCount: $("auditSelCount"),
+      selectAllBtn: $("auditSelectAllBtn"),
       clearSelBtn: $("auditClearSelBtn"),
       searchInput: $("auditSearchInput"),
       filterOnBtn: $("auditFilterOnBtn"),

@@ -409,6 +409,32 @@ export async function startProbeServer({
         return;
       }
 
+      if (method === "GET" && pathname === "/api/relay-audit/context") {
+        const model = url.searchParams.get("model") || "";
+        const excludeRunId = url.searchParams.get("excludeRunId") || "";
+        const runs = storage.getAuditContextByModel(model, { limit: 30 });
+        const peerMap = new Map();
+        for (const r of runs) {
+          if (excludeRunId && r.id === excludeRunId) continue;
+          for (const it of r.items || []) {
+            if (!it?.pin || !it.report) continue;
+            if (!peerMap.has(it.pin)) {
+              peerMap.set(it.pin, {
+                sourceRunId: r.id,
+                sourceCreatedAt: r.createdAt || null,
+                sourcePreset: r.config?.preset || "custom",
+                item: it,
+              });
+            }
+          }
+        }
+        sendJson(req, res, 200, {
+          model,
+          peers: [...peerMap.values()],
+        });
+        return;
+      }
+
       if (method === "DELETE" && pathname === "/api/relay-audit/history") {
         storage.clearAuditHistory();
         sendJson(req, res, 200, { ok: true });
@@ -433,7 +459,7 @@ export async function startProbeServer({
       }
 
       const auditMatch = pathname.match(
-        /^\/api\/relay-audit\/([a-zA-Z0-9_-]+)(?:\/(events|cancel|markdown))?$/
+        /^\/api\/relay-audit\/([a-zA-Z0-9_-]+)(?:\/(events|cancel|markdown|append))?$/
       );
       if (auditMatch) {
         const [, runId, sub] = auditMatch;
@@ -451,15 +477,51 @@ export async function startProbeServer({
           sendJson(req, res, 200, { ok });
           return;
         }
+        if (sub === "append" && method === "POST") {
+          const body = await readJsonBody(req);
+          try {
+            const run = auditRunner.appendAudit(runId, body);
+            sendJson(req, res, 200, { runId: run.id, run });
+          } catch (err) {
+            sendJson(req, res, err?.statusCode || 400, { error: String(err?.message || err) });
+          }
+          return;
+        }
         if (sub === "markdown" && method === "GET") {
           const run = auditRunner.getAuditRun(runId);
           if (!run) {
             sendJson(req, res, 404, { error: "Audit run not found" });
             return;
           }
+          const extraPinsRaw = url.searchParams.get("extraPins") || "";
+          const extraPins = extraPinsRaw
+            ? new Set(
+                extraPinsRaw
+                  .split(",")
+                  .map((s) => s.trim())
+                  .filter(Boolean)
+              )
+            : null;
+          let targetRun = run;
+          if (extraPins && extraPins.size > 0 && run.config?.model) {
+            const existingPins = new Set((run.items || []).map((it) => it.pin));
+            const mergedItems = [...(run.items || [])];
+            const ctxRuns = storage.getAuditContextByModel(run.config.model, { limit: 30 });
+            for (const cr of ctxRuns) {
+              if (cr.id === run.id) continue;
+              for (const it of cr.items || []) {
+                if (!it?.pin || !it.report) continue;
+                if (extraPins.has(it.pin) && !existingPins.has(it.pin)) {
+                  existingPins.add(it.pin);
+                  mergedItems.push(it);
+                }
+              }
+            }
+            targetRun = { ...run, items: mergedItems };
+          }
           sendJson(req, res, 200, {
             filename: `${run.id}-${String(run.config?.model || "audit").replace(/[^a-zA-Z0-9._-]+/g, "_")}.md`,
-            markdown: buildAuditMarkdown(run),
+            markdown: buildAuditMarkdown(targetRun),
           });
           return;
         }
