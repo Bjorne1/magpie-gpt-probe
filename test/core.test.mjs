@@ -5,7 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isGptRelatedAccount, isStandardGptModel } from "../src/gateway.mjs";
 import { evaluateL1Verdict } from "../src/l1-probe.mjs";
+import { releaseDetector } from "../src/l2-fingerprint.mjs";
 import { extractHtmlArtifact, inspectHtmlArtifact, runL3Visual } from "../src/l3-visual.mjs";
+import { isCodexProtocolBaseline } from "../src/relay/probes.mjs";
+import { countTextTokens, releaseTokenizers } from "../src/relay/tokenizer.mjs";
 import { createProbeRunner } from "../src/runner.mjs";
 import { startProbeServer } from "../src/server.mjs";
 import { createStorage } from "../src/storage.mjs";
@@ -1201,5 +1204,47 @@ describe("L3 streaming idle timeout and hard cap", () => {
     } finally {
       mockGateway.close();
     }
+  });
+});
+
+describe("Codex protocol baseline & idle memory release", () => {
+  test("recognizes modern ~3558 tok Codex instructions baseline when System/multi-turn intact and delta is constant", () => {
+    expect(
+      isCodexProtocolBaseline({
+        canaryOk: true,
+        multiTurnOk: true,
+        hiddenPromptTokenDelta: 3558,
+        canaryPromptDelta: 3540,
+      })
+    ).toBe(true);
+
+    // Must still reject when System instruction is lost (e.g. overwritten)
+    expect(
+      isCodexProtocolBaseline({
+        canaryOk: false,
+        multiTurnOk: true,
+        hiddenPromptTokenDelta: 3474,
+        canaryPromptDelta: 3470,
+      })
+    ).toBe(false);
+
+    // Must reject when delta scales significantly instead of staying constant
+    expect(
+      isCodexProtocolBaseline({
+        canaryOk: true,
+        multiTurnOk: true,
+        hiddenPromptTokenDelta: 3558,
+        canaryPromptDelta: 4500,
+      })
+    ).toBe(false);
+  });
+
+  test("releases cached tokenizers and detector cleanly and reloads on demand", () => {
+    const n1 = countTextTokens("hello codex baseline", "gpt-6.3-astra");
+    expect(n1).toBeGreaterThan(0);
+    releaseTokenizers();
+    releaseDetector();
+    const n2 = countTextTokens("hello codex baseline", "gpt-6.3-astra");
+    expect(n2).toBe(n1);
   });
 });

@@ -52,6 +52,7 @@
     activeTab: "report",
     analysisLayer: null,
     includeHistoryPeers: false,
+    onlyAbnormal: false,
     modalHtml: "",
     modalFilename: "frog-bike.html",
   };
@@ -814,6 +815,168 @@
     `;
   }
 
+  function summarizeL1Cell(l1) {
+    if (!l1) return '<span class="badge b-skip">等待</span>';
+    if (l1.status === "disabled") return '<span class="analysis-sub">—</span>';
+    if (l1.status === "running") return '<span class="badge b-warn">检测中</span>';
+    const cls = verdictBadgeClass(l1.status);
+    const label = l1.status === "ok" ? "正常" : l1.status === "degraded" ? "降智" : "失败";
+    const details = [];
+    if (typeof l1.topP === "number") details.push(`top_p=${l1.topP}`);
+    if (l1.audioStatus === "ok") details.push("音频✓");
+    else if (l1.audioStatus === "degraded") details.push("音频✕");
+    else if (l1.audioStatus === "error") details.push("音频错");
+    return `<span class="badge ${cls}">${label}</span>${
+      details.length ? `<div class="cell-sub">${esc(details.join(" · "))}</div>` : ""
+    }`;
+  }
+
+  function summarizeL2Cell(l2) {
+    if (!l2) return '<span class="badge b-skip">等待</span>';
+    if (l2.status === "disabled") return '<span class="analysis-sub">—</span>';
+    if (l2.status === "running") return '<span class="badge b-warn">检测中</span>';
+    if (l2.status === "skipped") return '<span class="badge b-skip">已短接</span>';
+    const cls = verdictBadgeClass(l2.status);
+    const label =
+      l2.status === "ok"
+        ? "匹配"
+        : l2.status === "mismatch"
+        ? "换模"
+        : l2.status === "inconclusive"
+        ? "样本不足"
+        : "失败";
+    const top = l2.topCandidates?.[0];
+    const sub = top
+      ? `${top.displayName || top.model}${
+          typeof top.probability === "number" ? ` ${Math.round(top.probability * 100)}%` : ""
+        }`
+      : "";
+    return `<span class="badge ${cls}">${label}</span>${
+      sub ? `<div class="cell-sub">${esc(sub)}</div>` : ""
+    }`;
+  }
+
+  function summarizeL3Cell(l3) {
+    if (!l3) return '<span class="badge b-skip">等待</span>';
+    if (l3.status === "disabled") return '<span class="analysis-sub">—</span>';
+    if (l3.status === "running") return '<span class="badge b-warn">生成中</span>';
+    if (l3.status === "skipped") return '<span class="badge b-skip">已短接</span>';
+    if (l3.status === "error") return '<span class="badge b-bad">失败</span>';
+    const st = l3.stats || {};
+    const cls = verdictBadgeClass(l3.status);
+    const label = st.hasSvg ? "正常" : "异常";
+    const sub = st.hasSvg
+      ? `${st.svgElements || 0} 元素 · ${st.hasAnimation ? "动画✓" : "无动画"}`
+      : "无 SVG";
+    return `<span class="badge ${cls}">${label}</span><div class="cell-sub">${esc(sub)}</div>`;
+  }
+
+  function isAbnormalItem(item) {
+    if (item.status !== "done") return false;
+    return item.verdict && item.verdict !== "ok";
+  }
+
+  function renderVerdictOverview(run, enabledLayers) {
+    const items = run?.items || [];
+    if (!items.length) return "";
+
+    let okCount = 0;
+    let degradedCount = 0;
+    let otherBadCount = 0;
+    for (const it of items) {
+      if (it.status !== "done") continue;
+      if (it.verdict === "ok") okCount++;
+      else if (it.verdict === "degraded" || it.verdict === "mismatch") degradedCount++;
+      else otherBadCount++;
+    }
+    const abnormalCount = degradedCount + otherBadCount;
+    const visibleItems = state.onlyAbnormal ? items.filter(isAbnormalItem) : items;
+
+    const showL1 = enabledLayers.includes("l1");
+    const showL2 = enabledLayers.includes("l2");
+    const showL3 = enabledLayers.includes("l3");
+
+    const rowsHtml = visibleItems.length
+      ? visibleItems
+          .map((item) => {
+            const verdictHtml =
+              item.status === "done"
+                ? `<span class="badge ${verdictBadgeClass(item.verdict)}">${esc(item.verdictLabel || item.verdict)}</span>`
+                : item.status === "running"
+                ? `<span class="badge b-warn">检测中</span>`
+                : item.status === "cancelled"
+                ? `<span class="badge b-skip">已取消</span>`
+                : `<span class="badge b-skip">排队中</span>`;
+            const rowCls =
+              item.verdict === "degraded" || item.verdict === "mismatch"
+                ? "overview-row-bad"
+                : item.official
+                ? "analysis-row-baseline"
+                : "";
+            return `
+              <tr class="${rowCls}" data-jump-card-pin="${esc(item.pin)}">
+                <td>
+                  <div class="analysis-provider">
+                    <strong>${esc(item.provider)} / ${esc(item.label)}</strong>
+                    <span class="badge ${item.official ? "b-official" : "b-third"}">${item.official ? "官方" : "第三方"}</span>
+                  </div>
+                </td>
+                <td>${verdictHtml}</td>
+                ${showL1 ? `<td>${summarizeL1Cell(item.l1)}</td>` : ""}
+                ${showL2 ? `<td>${summarizeL2Cell(item.l2)}</td>` : ""}
+                ${showL3 ? `<td>${summarizeL3Cell(item.l3)}</td>` : ""}
+                <td class="num">
+                  <div class="cell-main mono">${formatMs(item.elapsedMs)}</div>
+                  <div class="cell-sub mono">${item.usage?.totalTokens ? `${item.usage.totalTokens.toLocaleString()} tok` : "—"}</div>
+                </td>
+                <td>
+                  <button class="btn btn-xs" type="button" data-open-audit-pin="${esc(item.pin)}" title="带入深度网关审计">深度审计 →</button>
+                </td>
+              </tr>
+            `;
+          })
+          .join("")
+      : `<tr><td colspan="${4 + enabledLayers.length}" class="audit-probe-detail" style="text-align:center;padding:12px;">当前全部账号检测正常，无降智或异常项。</td></tr>`;
+
+    return `
+      <div class="analysis-box verdict-overview-box">
+        <div class="analysis-head">
+          <div class="analysis-title">
+            <span>降智结论总览</span>
+            <span class="badge b-ok">正常 ${okCount}</span>
+            ${degradedCount > 0 ? `<span class="badge b-bad">疑似降智/换模 ${degradedCount}</span>` : ""}
+            ${otherBadCount > 0 ? `<span class="badge b-warn">异常/待确认 ${otherBadCount}</span>` : ""}
+          </div>
+          <div class="analysis-controls">
+            ${
+              abnormalCount > 0 || state.onlyAbnormal
+                ? `<button type="button" class="chip-toggle ${
+                    state.onlyAbnormal ? "on" : ""
+                  }" data-toggle-only-abnormal="1">仅看降智/异常 (${abnormalCount})</button>`
+                : ""
+            }
+          </div>
+        </div>
+        <div class="analysis-table-wrap">
+          <table class="analysis-table audit-cmp-table">
+            <thead>
+              <tr>
+                <th>服务商</th>
+                <th>综合结论</th>
+                ${showL1 ? `<th>L1 硬探针</th>` : ""}
+                ${showL2 ? `<th>L2 行为指纹</th>` : ""}
+                ${showL3 ? `<th>L3 视觉盲测</th>` : ""}
+                <th class="num">耗时 / Token</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
   function renderRunReport(run) {
     if (!run || !run.items?.length) {
       el.reportContainer.innerHTML = `<div class="empty-state">选择左侧账号和检测层后，点击右上角「开始检测」按需发起探测。</div>`;
@@ -857,9 +1020,11 @@
         `
         : "";
 
+    const overviewHtml = renderVerdictOverview(run, enabledLayers);
     const analysisHtml = renderAnalysisPanel(run, enabledLayers, comparisons);
+    const visibleCards = state.onlyAbnormal ? run.items.filter(isAbnormalItem) : run.items;
 
-    const html = `${retryBannerHtml}${analysisHtml}<div class="result-cards">${run.items
+    const html = `${retryBannerHtml}${overviewHtml}${analysisHtml}<div class="result-cards">${visibleCards
       .map((item) => {
         const statusBadge =
           item.status === "done"
@@ -1807,6 +1972,27 @@
     if (histToggle) {
       state.includeHistoryPeers = !state.includeHistoryPeers;
       if (state.currentRun) renderRunReport(state.currentRun);
+      return;
+    }
+    const abnormalToggle = ev.target.closest("[data-toggle-only-abnormal]");
+    if (abnormalToggle) {
+      state.onlyAbnormal = !state.onlyAbnormal;
+      if (state.currentRun) renderRunReport(state.currentRun);
+      return;
+    }
+    const jumpRow = ev.target.closest("tr[data-jump-card-pin]");
+    if (jumpRow) {
+      const pin = jumpRow.dataset.jumpCardPin;
+      const card = el.reportContainer.querySelector(
+        `.res-card[data-card-pin="${CSS.escape(pin)}"]`
+      );
+      if (card) {
+        card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        card.classList.remove("detail-focus");
+        void card.offsetWidth;
+        card.classList.add("detail-focus");
+        setTimeout(() => card.classList.remove("detail-focus"), 1500);
+      }
     }
   });
 

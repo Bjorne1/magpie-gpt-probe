@@ -18,6 +18,27 @@ import {
 
 let cachedDetectorPromise = null;
 let cachedBankPath = null;
+let detectorIdleTimer = null;
+const DETECTOR_IDLE_MS = 5 * 60 * 1000;
+
+export function releaseDetector() {
+  cachedDetectorPromise = null;
+  cachedBankPath = null;
+  if (detectorIdleTimer) {
+    clearTimeout(detectorIdleTimer);
+    detectorIdleTimer = null;
+  }
+}
+
+function scheduleDetectorIdleRelease() {
+  if (detectorIdleTimer) clearTimeout(detectorIdleTimer);
+  detectorIdleTimer = setTimeout(() => {
+    cachedDetectorPromise = null;
+    cachedBankPath = null;
+    detectorIdleTimer = null;
+  }, DETECTOR_IDLE_MS);
+  detectorIdleTimer.unref?.();
+}
 
 export function getBankStatus(dataDir) {
   const cachePath = join(dataDir, "lmfpd-data.bin");
@@ -53,6 +74,7 @@ export async function ensureDetector(dataDir, { forceRefresh = false } = {}) {
       throw err;
     });
   }
+  scheduleDetectorIdleRelease();
   return cachedDetectorPromise;
 }
 

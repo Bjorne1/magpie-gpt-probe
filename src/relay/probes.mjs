@@ -48,6 +48,47 @@ const AD_TAIL_SIGNATURES = [
   /t\.me\/|discord\.gg\//i,
 ];
 
+const CODEX_BASELINE_MIN_TOKENS = 180;
+const CODEX_BASELINE_MAX_TOKENS = 8000;
+
+export function getCodexBaselineTolerance(baseTokens = 0) {
+  return Math.max(64, Math.round(Math.abs(Number(baseTokens) || 0) * 0.06));
+}
+
+export function isCodexProtocolBaseline({
+  canaryOk,
+  multiTurnOk,
+  hasWrapper = false,
+  brevitySuspected = false,
+  hasAdTail = false,
+  invisibleCount = 0,
+  hiddenPromptTokenDelta = null,
+  canaryPromptDelta = null,
+}) {
+  if (
+    !canaryOk ||
+    !multiTurnOk ||
+    hasWrapper ||
+    brevitySuspected ||
+    hasAdTail ||
+    invisibleCount > 0 ||
+    hiddenPromptTokenDelta === null
+  ) {
+    return false;
+  }
+  if (
+    hiddenPromptTokenDelta < CODEX_BASELINE_MIN_TOKENS ||
+    hiddenPromptTokenDelta > CODEX_BASELINE_MAX_TOKENS
+  ) {
+    return false;
+  }
+  if (canaryPromptDelta === null || canaryPromptDelta <= 24) {
+    return true;
+  }
+  const tol = getCodexBaselineTolerance(hiddenPromptTokenDelta);
+  return Math.abs(canaryPromptDelta - hiddenPromptTokenDelta) <= tol;
+}
+
 export function isReasoningModelName(modelName = '') {
   const m = String(modelName || '')
     .trim()
@@ -1150,27 +1191,25 @@ export async function executeFullInspection({
       const hiddenPromptTokenDelta =
         reportedSniffPrompt !== null ? reportedSniffPrompt - expectedSniffPrompt.tokens : null;
 
-      // 识别标准 Codex OAuth 协议桥固定 instructions 头部基线（通常约 +295 tok）：
-      // 要求 System 权重保真、3 轮记忆完整、零逆向套壳/省流/水印，且差额稳定处于固定头部区间而非倍率膨胀
-      const isCodexInstructionsBaseline =
-        Boolean(canaryRes.ok) &&
-        Boolean(mtRes.mtPassed) &&
-        matchedWrappers.length === 0 &&
-        !brevityTruncationSuspected &&
-        !matchedAdTails &&
-        invisibleScan.count === 0 &&
-        hiddenPromptTokenDelta !== null &&
-        hiddenPromptTokenDelta >= 180 &&
-        hiddenPromptTokenDelta <= 350 &&
-        (canaryPromptDelta === null ||
-          canaryPromptDelta <= 24 ||
-          Math.abs(canaryPromptDelta - hiddenPromptTokenDelta) <= 36);
+      // 识别标准 Codex OAuth / Responses 协议桥固定 instructions 头部基线（老版约 +295 tok，新版模型可达 +3500~5000 tok）：
+      // 要求 System 权重保真、3 轮记忆完整、零逆向套壳/省流/水印，且有无 System 两次短请求的输入差额保持恒定而非倍率膨胀
+      const isCodexInstructionsBaseline = isCodexProtocolBaseline({
+        canaryOk: Boolean(canaryRes.ok),
+        multiTurnOk: Boolean(mtRes.mtPassed),
+        hasWrapper: matchedWrappers.length > 0,
+        brevitySuspected: brevityTruncationSuspected,
+        hasAdTail: matchedAdTails,
+        invisibleCount: invisibleScan.count,
+        hiddenPromptTokenDelta,
+        canaryPromptDelta,
+      });
 
       if (isCodexInstructionsBaseline) {
+        const tol = getCodexBaselineTolerance(hiddenPromptTokenDelta);
         codexBaseline.active = true;
         codexBaseline.noSysTokens = hiddenPromptTokenDelta;
         codexBaseline.withSysTokens =
-          canaryPromptDelta !== null && Math.abs(canaryPromptDelta - hiddenPromptTokenDelta) <= 36
+          canaryPromptDelta !== null && Math.abs(canaryPromptDelta - hiddenPromptTokenDelta) <= tol
             ? canaryPromptDelta
             : 0;
       }
@@ -1414,7 +1453,7 @@ export async function executeFullInspection({
           ? Number((unexplainedCompletionTokens / localNsOutTokens).toFixed(3))
           : null;
 
-      // 若网关对不同长度短请求附加恒定的 Codex OAuth instructions 协议基线（约 +295 tok）且输出无虚标，纳入协议基线
+      // 若网关对不同长度短请求附加恒定的 Codex OAuth / Responses 协议基线且输出无虚标，纳入协议基线
       const rawAuditPromptDelta =
         reportedPrompt !== null ? reportedPrompt - localPrompt.tokens : null;
       const rawPairPromptDelta = pTok1 > 0 ? pTok1 - pairLocalPrompt.tokens : null;
@@ -1423,7 +1462,8 @@ export async function executeFullInspection({
         codexBaseline.active &&
         codexBaseline.withSysTokens > 0 &&
         rawAuditPromptDelta !== null &&
-        Math.abs(rawAuditPromptDelta - codexBaseline.withSysTokens) <= 36
+        Math.abs(rawAuditPromptDelta - codexBaseline.withSysTokens) <=
+          getCodexBaselineTolerance(codexBaseline.withSysTokens)
       ) {
         protocolBaselineTokens = codexBaseline.withSysTokens;
       } else if (
@@ -1431,9 +1471,10 @@ export async function executeFullInspection({
         idStr.startsWith('resp_') &&
         rawAuditPromptDelta !== null &&
         rawPairPromptDelta !== null &&
-        rawPairPromptDelta >= 180 &&
-        rawPairPromptDelta <= 350 &&
-        Math.abs(rawAuditPromptDelta - rawPairPromptDelta) <= 36 &&
+        rawPairPromptDelta >= CODEX_BASELINE_MIN_TOKENS &&
+        rawPairPromptDelta <= CODEX_BASELINE_MAX_TOKENS &&
+        Math.abs(rawAuditPromptDelta - rawPairPromptDelta) <=
+          getCodexBaselineTolerance(rawPairPromptDelta) &&
         (completionInflationRatio === null || completionInflationRatio <= 1.2)
       ) {
         protocolBaselineTokens = rawAuditPromptDelta;
@@ -2648,15 +2689,16 @@ export async function executeFullInspection({
     };
   }
 
-  // 若已确认为标准 Codex OAuth 固定 instructions 头部基线，在全轮账本对账中将该恒定头部纳入理论基线，避免短提示词样本失真
+  // 若已确认为标准 Codex OAuth / Responses 固定 instructions 头部基线，在全轮账本对账中将该恒定头部纳入理论基线，避免短提示词样本失真
   if (codexBaseline.active && auditEntries.length > 0) {
     let recomputedHonestUsd = 0;
     for (const entry of auditEntries) {
-      if (entry.protocol === 'chat') {
+      if (entry.protocol === 'chat' || entry.protocol === 'responses') {
         const baseTok = entry.hasSystemRole
-          ? codexBaseline.withSysTokens
+          ? codexBaseline.withSysTokens || codexBaseline.noSysTokens
           : codexBaseline.noSysTokens;
-        if (baseTok > 0 && entry.billedInput - entry.honestInput >= baseTok - 36) {
+        const tol = getCodexBaselineTolerance(baseTok);
+        if (baseTok > 0 && entry.billedInput - entry.honestInput >= baseTok - tol) {
           entry.protocolBaselineTokens = baseTok;
           entry.honestInput += baseTok;
           const updatedHonestCost = estimateOfficialCostUsd({

@@ -576,8 +576,8 @@ export function createRelayAuditRunner({
 
     setTimeout(() => {
       const e = activeRuns.get(run.id);
-      if (e && e.listeners.size === 0) activeRuns.delete(run.id);
-    }, 10 * 60 * 1000).unref?.();
+      if (e && e.listeners.size === 0 && e.run.status !== "running") activeRuns.delete(run.id);
+    }, 2 * 60 * 1000).unref?.();
   }
 
   function getAuditRun(runId) {

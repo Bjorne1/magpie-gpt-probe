@@ -23,6 +23,9 @@
     history: [],
     eventSource: null,
     activeSubTab: "report",
+    excludedDeductions: new Set(),
+    baselinePin: null,
+    lastRunId: null,
     api: null,
     showError: null,
   };
@@ -246,6 +249,317 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  function scoreToGrade(score) {
+    if (score >= 94) return "S";
+    if (score >= 85) return "A";
+    if (score >= 72) return "B";
+    if (score >= 55) return "C";
+    return "D";
+  }
+
+  function computeAdjustedAudit(report) {
+    const rawScore = Number(report?.score ?? 0);
+    const rawGrade = report?.grade || scoreToGrade(rawScore);
+    const allDeductions = Array.isArray(report?.deductions) ? report.deductions : [];
+    const excluded = state.excludedDeductions;
+    if (!excluded || excluded.size === 0) {
+      return {
+        score: rawScore,
+        grade: rawGrade,
+        rawScore,
+        rawGrade,
+        adjusted: false,
+        activeDeductions: allDeductions,
+        excludedCount: 0,
+      };
+    }
+    let score = 100;
+    const activeDeductions = [];
+    let excludedCount = 0;
+    for (const d of allDeductions) {
+      if (excluded.has(d.category)) {
+        excludedCount++;
+        continue;
+      }
+      const pts = Math.abs(Number(d.points) || 0);
+      score = Math.max(0, score - pts);
+      activeDeductions.push(d);
+    }
+    // Preserve any non-deduction base offset if rawScore wasn't 100 - sum(deductions)
+    const rawSum = allDeductions.reduce((s, d) => s + Math.abs(Number(d.points) || 0), 0);
+    const baseOffset = rawScore - Math.max(0, 100 - rawSum);
+    const finalScore = Math.max(0, Math.min(100, score + baseOffset));
+    return {
+      score: finalScore,
+      grade: scoreToGrade(finalScore),
+      rawScore,
+      rawGrade,
+      adjusted: excludedCount > 0,
+      activeDeductions,
+      excludedCount,
+    };
+  }
+
+  function syncRunComparisonDefaults(run) {
+    const runId = run?.id || null;
+    if (runId !== state.lastRunId) {
+      state.lastRunId = runId;
+      state.excludedDeductions = new Set();
+      const items = run?.items || [];
+      const official = items.find((i) => i.official);
+      state.baselinePin = official ? official.pin : null;
+    } else if (state.baselinePin && !(run?.items || []).some((i) => i.pin === state.baselinePin)) {
+      const official = (run?.items || []).find((i) => i.official);
+      state.baselinePin = official ? official.pin : null;
+    }
+  }
+
+  function getAuditCoreStatus(item, adj) {
+    const r = item.report;
+    if (!r) {
+      return { cls: "b-skip", text: item.status === "running" ? "审计中" : item.status === "error" ? "失败" : "待测" };
+    }
+    const inj = r.highlightsDetail?.injection;
+    const pool = r.highlightsDetail?.pool;
+    const downgrade = Boolean(r.modelCheck?.downgraded || pool?.modelDowngradeDetected);
+    if (downgrade) return { cls: "b-bad", text: "型号降级" };
+    if (inj && inj.systemRoleIntact === false) return { cls: "b-bad", text: "System 被篡改" };
+    if (inj && inj.matchedWrappers?.length > 0) return { cls: "b-bad", text: "疑似套壳" };
+    if (adj.score >= 85) return { cls: "b-ok", text: "表现正常" };
+    if (adj.score >= 70) return { cls: "b-warn", text: "轻度异常" };
+    return { cls: "b-bad", text: "存在异常" };
+  }
+
+  function formatDiffMs(val, base) {
+    if (val == null || base == null || Number.isNaN(val) || Number.isNaN(base)) return "";
+    const diff = val - base;
+    if (Math.abs(diff) < 50) return "";
+    const sign = diff > 0 ? "+" : "-";
+    const abs = Math.abs(diff);
+    const text = abs < 1000 ? `${Math.round(abs)}ms` : `${(abs / 1000).toFixed(1)}s`;
+    return `<div class="cell-sub ${diff > 1500 ? "delta-warn" : "delta-muted"}">${sign}${text}</div>`;
+  }
+
+  function formatDiffNum(val, base, suffix = "", warnThreshold = null) {
+    if (val == null || base == null || Number.isNaN(val) || Number.isNaN(base)) return "";
+    const diff = val - base;
+    if (Math.abs(diff) < 0.005) return "";
+    const sign = diff > 0 ? "+" : "";
+    const formatted = Number.isInteger(diff) ? diff.toLocaleString() : diff.toFixed(2);
+    const cls = warnThreshold !== null && diff >= warnThreshold ? "delta-warn" : "delta-muted";
+    return `<div class="cell-sub ${cls}">${sign}${formatted}${suffix}</div>`;
+  }
+
+  function renderAuditSummaryTable(run) {
+    const items = run?.items || [];
+    const doneItems = items.filter((i) => i.report);
+    if (doneItems.length === 0) return "";
+
+    const baselineItem = state.baselinePin
+      ? doneItems.find((i) => i.pin === state.baselinePin) || null
+      : null;
+
+    // Collect all deduction categories across finished items
+    const catMap = new Map();
+    const baseCatSet = new Set((baselineItem?.report?.deductions || []).map((d) => d.category));
+    for (const it of doneItems) {
+      for (const d of it.report?.deductions || []) {
+        const cur = catMap.get(d.category) || {
+          category: d.category,
+          count: 0,
+          inBaseline: baseCatSet.has(d.category),
+          maxPts: 0,
+        };
+        cur.count++;
+        cur.maxPts = Math.max(cur.maxPts, Math.abs(Number(d.points) || 0));
+        catMap.set(d.category, cur);
+      }
+    }
+    const categories = [...catMap.values()].sort((a, b) => {
+      if (a.inBaseline !== b.inBaseline) return a.inBaseline ? -1 : 1;
+      return b.count - a.count || b.maxPts - a.maxPts;
+    });
+
+    const baseTtft =
+      baselineItem?.report?.highlightsDetail?.stream?.dynamics?.firstContentMs ??
+      baselineItem?.report?.highlightsDetail?.stream?.dynamics?.realTtftMs ??
+      null;
+    const baseHidden = baselineItem?.report?.highlightsDetail?.injection?.hiddenDeltaTokens ?? null;
+    const baseRatio = baselineItem?.report?.ledger?.overallTokenRatio ?? null;
+
+    const baselineOptions = [
+      `<option value="" ${!baselineItem ? "selected" : ""}>无对照基准</option>`,
+      ...doneItems.map(
+        (it) =>
+          `<option value="${esc(it.pin)}" ${baselineItem?.pin === it.pin ? "selected" : ""}>${esc(
+            it.provider
+          )} / ${esc(it.label)}${it.official ? " (官方)" : ""}</option>`
+      ),
+    ].join("");
+
+    const deductionFilterHtml =
+      categories.length > 0
+        ? `
+          <div class="audit-filter-bar">
+            <span class="audit-filter-label">扣分项筛选（点击可手动剔除并即时重算总分）：</span>
+            <div class="audit-filter-chips">
+              ${categories
+                .map((c) => {
+                  const isExcluded = state.excludedDeductions.has(c.category);
+                  const commonTag = c.inBaseline ? " · 基准同发" : "";
+                  return `<button type="button" class="chip-toggle ${
+                    isExcluded ? "chip-excluded" : "on"
+                  }" data-toggle-deduction="${esc(c.category)}" title="${
+                    isExcluded ? "点击恢复该项扣分" : "点击剔除该项扣分并重算总分"
+                  }">${isExcluded ? "已剔除: " : ""}${esc(c.category)} (${c.count}/${
+                    doneItems.length
+                  }${commonTag})</button>`;
+                })
+                .join("")}
+              ${
+                baseCatSet.size > 0
+                  ? `<button type="button" class="btn btn-xs" data-exclude-baseline-common="1" title="一键剔除基准账号也触发的共性扣分项">一键剔除基准共性项 (${baseCatSet.size})</button>`
+                  : ""
+              }
+              ${
+                state.excludedDeductions.size > 0
+                  ? `<button type="button" class="btn btn-xs" data-reset-deductions="1">恢复全部扣分</button>`
+                  : ""
+              }
+            </div>
+          </div>
+        `
+        : "";
+
+    const rowsHtml = items
+      .map((item) => {
+        const r = item.report;
+        const isBase = baselineItem && item.pin === baselineItem.pin;
+        if (!r) {
+          return `
+            <tr>
+              <td>
+                <div class="analysis-provider">
+                  <span>${esc(item.provider)} / ${esc(item.label)}</span>
+                  <span class="badge ${item.official ? "b-official" : "b-third"}">${item.official ? "官方" : "第三方"}</span>
+                </div>
+              </td>
+              <td colspan="6" class="audit-probe-detail">${esc(item.progressText || item.error || "等待中…")}</td>
+            </tr>
+          `;
+        }
+
+        const adj = computeAdjustedAudit(r);
+        const core = getAuditCoreStatus(item, adj);
+        const stDyn = r.highlightsDetail?.stream?.dynamics;
+        const ttft = stDyn ? (stDyn.firstContentMs ?? stDyn.realTtftMs ?? null) : null;
+        const tps = stDyn?.effectiveTps ?? null;
+        const hidden = r.highlightsDetail?.injection?.hiddenDeltaTokens ?? null;
+        const ratio = r.ledger?.overallTokenRatio ?? null;
+        const probes = r.atomicProbes || [];
+        const passCnt = probes.filter((p) => p.status === "pass").length;
+
+        const scoreHtml = `
+          <div class="audit-cmp-score">
+            <span class="audit-mini-grade ${gradeBadgeClass(adj.grade)}">${esc(adj.grade)}</span>
+            <div>
+              <div class="cell-main mono">${adj.score}<span class="cell-sub">/100</span></div>
+              ${
+                adj.adjusted
+                  ? `<div class="cell-sub">原 ${adj.rawScore} (${esc(adj.rawGrade)})</div>`
+                  : ""
+              }
+            </div>
+          </div>
+        `;
+
+        const activeDedHtml =
+          adj.activeDeductions.length > 0
+            ? `<div class="diag-list">${adj.activeDeductions
+                .map(
+                  (d) =>
+                    `<span class="badge b-bad" title="${esc(d.reason)}">${d.points} ${esc(
+                      d.category
+                    )}</span>`
+                )
+                .join("")}</div>`
+            : `<span class="badge b-ok">${adj.adjusted ? "剔除后无差异扣分" : "零扣分"}</span>`;
+
+        return `
+          <tr class="${isBase ? "analysis-row-baseline" : ""}" data-jump-audit-pin="${esc(item.pin)}">
+            <td>
+              <div class="analysis-provider">
+                <strong>${esc(item.provider)} / ${esc(item.label)}</strong>
+                <span class="badge ${item.official ? "b-official" : "b-third"}">${item.official ? "官方" : "第三方"}</span>
+                ${isBase ? `<span class="badge b-official">对照基准</span>` : ""}
+              </div>
+            </td>
+            <td>${scoreHtml}</td>
+            <td><span class="badge ${core.cls}">${esc(core.text)}</span></td>
+            <td>${activeDedHtml}</td>
+            <td class="num">
+              <div class="cell-main mono">${formatMs(ttft)}</div>
+              ${!isBase ? formatDiffMs(ttft, baseTtft) : `<div class="cell-sub">基准</div>`}
+            </td>
+            <td class="num">
+              <div class="cell-main mono">${tps ? `${tps} tok/s` : "—"}</div>
+            </td>
+            <td class="num">
+              <div class="cell-main mono">${hidden != null ? `+${hidden}` : "—"}</div>
+              ${!isBase ? formatDiffNum(hidden, baseHidden, " tok", 200) : `<div class="cell-sub">基准</div>`}
+            </td>
+            <td class="num">
+              <div class="cell-main mono">${ratio != null ? `${ratio}x` : "—"}</div>
+              ${!isBase ? formatDiffNum(ratio, baseRatio, "x", 0.2) : `<div class="cell-sub">基准</div>`}
+            </td>
+            <td class="num mono">${passCnt}/${probes.length}</td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    return `
+      <div class="analysis-box audit-summary-box">
+        <div class="analysis-head">
+          <div class="analysis-title">
+            <span>横向对比总览</span>
+            <span class="pill-subtle">${esc(run.config?.model || "")} · ${doneItems.length}/${items.length} 完成</span>
+            ${
+              state.excludedDeductions.size > 0
+                ? `<span class="badge b-info">已剔除 ${state.excludedDeductions.size} 项共性扣分</span>`
+                : ""
+            }
+          </div>
+          <div class="analysis-controls">
+            <label class="audit-base-label">
+              <span>对照基准：</span>
+              <select class="select select-xs" data-audit-baseline-select="1">${baselineOptions}</select>
+            </label>
+          </div>
+        </div>
+        ${deductionFilterHtml}
+        <div class="analysis-table-wrap">
+          <table class="analysis-table audit-cmp-table">
+            <thead>
+              <tr>
+                <th>服务商</th>
+                <th>有效总分</th>
+                <th>降智/状态</th>
+                <th>有效扣分项</th>
+                <th class="num">首段正文</th>
+                <th class="num">生成速率</th>
+                <th class="num">隐藏输入</th>
+                <th class="num">分词成本比</th>
+                <th class="num">通过探针</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
   function renderAuditItemCard(item, run) {
     const r = item.report;
     const isRunning = item.status === "running" || item.status === "queued";
@@ -306,6 +620,9 @@
     const ledger = r.ledger || {};
     const stDyn = r.highlightsDetail?.stream?.dynamics;
     const cacheInfo = r.highlightsDetail?.cache;
+    const adj = computeAdjustedAudit(r);
+    const core = getAuditCoreStatus(item, adj);
+    const isBase = state.baselinePin === item.pin;
 
     const categoryPills = (r.categories || [])
       .map((c) => {
@@ -313,15 +630,6 @@
         return `<div class="audit-cat-pill"><span class="badge ${cls}">${c.passedCount}/${c.totalCount}</span><span>${esc(c.label)}</span></div>`;
       })
       .join("");
-
-    const flagsHtml = (r.riskFlags || []).length
-      ? `<div class="audit-tag-row">${r.riskFlags
-          .map(
-            (f) =>
-              `<span class="badge ${f.level === "danger" ? "b-bad" : "b-warn"}">${esc(f.tag)}</span>`
-          )
-          .join("")}</div>`
-      : "";
 
     const highlightsHtml = (r.highlights || []).length
       ? `<div class="audit-tag-row">${r.highlights
@@ -331,12 +639,20 @@
 
     const deductionsHtml = (r.deductions || []).length
       ? `<div class="audit-deductions">
-          <div class="audit-subhead">扣分明细 (${r.deductions.length})</div>
+          <div class="audit-subhead">扣分明细 (${adj.activeDeductions.length} 有效${
+            adj.excludedCount > 0 ? ` / ${adj.excludedCount} 已剔除` : ""
+          })</div>
           <ul>${r.deductions
-            .map(
-              (d) =>
-                `<li><span class="badge b-bad mono">${d.points} 分</span> <strong>${esc(d.category)}</strong>：${esc(d.reason)}</li>`
-            )
+            .map((d) => {
+              const isEx = state.excludedDeductions.has(d.category);
+              return `<li class="${isEx ? "deduction-excluded" : ""}">
+                <span class="badge ${isEx ? "b-skip" : "b-bad"} mono">${d.points} 分</span>
+                <strong>${esc(d.category)}</strong>：${esc(d.reason)}
+                <button type="button" class="btn-link-inline" data-toggle-deduction="${esc(d.category)}">${
+                isEx ? "恢复" : "剔除"
+              }</button>
+              </li>`;
+            })
             .join("")}</ul>
         </div>`
       : `<div class="audit-clean-note">零扣分项，已测探针全部符合预期。</div>`;
@@ -356,24 +672,28 @@
       .join("");
 
     return `
-      <div class="audit-card" data-audit-card-pin="${esc(item.pin)}">
+      <div class="audit-card ${isBase ? "audit-card-baseline" : ""}" data-audit-card-pin="${esc(item.pin)}">
         <div class="audit-hero">
-          <div class="audit-score-box ${gradeBadgeClass(r.grade)}">
-            <div class="audit-grade">${esc(r.grade)}</div>
-            <div class="audit-score mono">${r.score}<span>/100</span></div>
+          <div class="audit-score-box ${gradeBadgeClass(adj.grade)}">
+            <div class="audit-grade">${esc(adj.grade)}</div>
+            <div class="audit-score mono">${adj.score}<span>/100</span></div>
+            ${
+              adj.adjusted
+                ? `<div class="audit-score-raw mono">原 ${adj.rawScore}</div>`
+                : ""
+            }
           </div>
           <div class="audit-hero-main">
             <div class="res-id">
               <strong>${esc(item.provider)} / ${esc(item.label)}</strong>
               <span class="badge ${item.official ? "b-official" : "b-third"}">${item.official ? "官方" : "第三方"}</span>
+              ${isBase ? `<span class="badge b-official">对照基准</span>` : ""}
               <span class="mono" style="color:var(--muted-fg)">${esc(run.config?.model || "")}</span>
-              <span class="badge ${r.grade === "S" || r.grade === "A" ? "b-ok" : r.grade === "B" ? "b-info" : "b-bad"}">${esc(vd.authenticityLabel || "已评估")}</span>
+              <span class="badge ${core.cls}">${esc(core.text)}</span>
               ${vd.channelLabel ? `<span class="pill-subtle">${esc(vd.channelLabel)}</span>` : ""}
             </div>
-            <div class="audit-grade-label">${esc(r.gradeLabel || "")}</div>
-            ${vd.description ? `<div class="audit-desc">${esc(vd.description)}</div>` : ""}
-            ${flagsHtml}
             ${highlightsHtml}
+            <div class="audit-cat-grid">${categoryPills}</div>
           </div>
         </div>
 
@@ -404,12 +724,10 @@
           </div>
         </div>
 
-        <div class="audit-cat-grid">${categoryPills}</div>
-
         ${deductionsHtml}
 
-        <details class="audit-details" open>
-          <summary>原子探针逐项明细 (${(r.atomicProbes || []).length} 项)</summary>
+        <details class="audit-details">
+          <summary>展开原子探针逐项明细 (${(r.atomicProbes || []).length} 项)</summary>
           <div class="audit-probe-table-wrap">
             <table class="audit-probe-table">
               <thead>
@@ -443,7 +761,9 @@
           : `已完成 · 模型 ${run.config?.model} · ${new Date(run.createdAt).toLocaleTimeString()}`;
     }
 
-    el.reportContainer.innerHTML = `<div class="audit-cards">${run.items
+    syncRunComparisonDefaults(run);
+    const summaryHtml = renderAuditSummaryTable(run);
+    el.reportContainer.innerHTML = `${summaryHtml}<div class="audit-cards">${run.items
       .map((item) => renderAuditItemCard(item, run))
       .join("")}</div>`;
   }
@@ -731,6 +1051,61 @@
       } catch (err) {
         state.showError?.(`加载审计详情失败: ${err.message}`);
       }
+    });
+
+    el.reportContainer?.addEventListener("click", (ev) => {
+      const toggleBtn = ev.target.closest("[data-toggle-deduction]");
+      if (toggleBtn) {
+        ev.stopPropagation();
+        const cat = toggleBtn.dataset.toggleDeduction;
+        if (cat) {
+          if (state.excludedDeductions.has(cat)) state.excludedDeductions.delete(cat);
+          else state.excludedDeductions.add(cat);
+          renderReport(state.currentRun);
+        }
+        return;
+      }
+
+      const commonBtn = ev.target.closest("[data-exclude-baseline-common]");
+      if (commonBtn) {
+        ev.stopPropagation();
+        const baseItem = (state.currentRun?.items || []).find((i) => i.pin === state.baselinePin);
+        for (const d of baseItem?.report?.deductions || []) {
+          state.excludedDeductions.add(d.category);
+        }
+        renderReport(state.currentRun);
+        return;
+      }
+
+      const resetBtn = ev.target.closest("[data-reset-deductions]");
+      if (resetBtn) {
+        ev.stopPropagation();
+        state.excludedDeductions.clear();
+        renderReport(state.currentRun);
+        return;
+      }
+
+      const row = ev.target.closest("tr[data-jump-audit-pin]");
+      if (row) {
+        const pin = row.dataset.jumpAuditPin;
+        const card = el.reportContainer.querySelector(
+          `.audit-card[data-audit-card-pin="${CSS.escape(pin)}"]`
+        );
+        if (card) {
+          card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          card.classList.remove("detail-focus");
+          void card.offsetWidth;
+          card.classList.add("detail-focus");
+          setTimeout(() => card.classList.remove("detail-focus"), 1500);
+        }
+      }
+    });
+
+    el.reportContainer?.addEventListener("change", (ev) => {
+      const sel = ev.target.closest("select[data-audit-baseline-select]");
+      if (!sel) return;
+      state.baselinePin = sel.value || null;
+      renderReport(state.currentRun);
     });
 
     el.clearHistoryBtn?.addEventListener("click", async () => {

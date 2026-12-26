@@ -8,6 +8,27 @@ import { getEncoding } from 'js-tiktoken';
 
 let encO200k = null;
 let encCl100k = null;
+let idleReleaseTimer = null;
+const TOKENIZER_IDLE_MS = 5 * 60 * 1000;
+
+export function releaseTokenizers() {
+  encO200k = null;
+  encCl100k = null;
+  if (idleReleaseTimer) {
+    clearTimeout(idleReleaseTimer);
+    idleReleaseTimer = null;
+  }
+}
+
+function scheduleIdleRelease() {
+  if (idleReleaseTimer) clearTimeout(idleReleaseTimer);
+  idleReleaseTimer = setTimeout(() => {
+    encO200k = null;
+    encCl100k = null;
+    idleReleaseTimer = null;
+  }, TOKENIZER_IDLE_MS);
+  idleReleaseTimer.unref?.();
+}
 
 function resolveEncoder(modelName = '') {
   const m = String(modelName || '').toLowerCase();
@@ -15,6 +36,7 @@ function resolveEncoder(modelName = '') {
     m.includes('gpt-3.5') ||
     (m.includes('gpt-4') && !m.includes('gpt-4o') && !m.includes('gpt-4.1') && !m.includes('gpt-4.5'));
 
+  scheduleIdleRelease();
   if (isLegacy) {
     if (!encCl100k) encCl100k = getEncoding('cl100k_base');
     return { encodingName: 'cl100k_base', enc: encCl100k };

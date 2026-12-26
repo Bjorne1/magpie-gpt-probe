@@ -48,6 +48,16 @@ export function createProbeRunner({
   l3Runner = runL3Visual,
 }) {
   const activeRuns = new Map(); // runId -> { run, controller, listeners: Set<fn> }
+  const RUN_IDLE_EVICT_MS = 2 * 60 * 1000;
+
+  function scheduleRunEvict(runId) {
+    setTimeout(() => {
+      const e = activeRuns.get(runId);
+      if (e && e.listeners.size === 0 && e.run.status !== "running") {
+        activeRuns.delete(runId);
+      }
+    }, RUN_IDLE_EVICT_MS).unref?.();
+  }
 
   function emit(runId, eventName, payload) {
     const entry = activeRuns.get(runId);
@@ -136,6 +146,7 @@ export function createProbeRunner({
       run.finishedAt = new Date().toISOString();
       emit(runId, "run_done", run);
       storage?.appendRun(run);
+      scheduleRunEvict(runId);
     });
 
     return run;
@@ -289,11 +300,8 @@ export function createProbeRunner({
     storage?.appendRun(run);
     emit(run.id, "run_done", run);
 
-    // Keep finished run in memory for 10 minutes for quick re-reads, then rely on history
-    setTimeout(() => {
-      const e = activeRuns.get(run.id);
-      if (e && e.listeners.size === 0) activeRuns.delete(run.id);
-    }, 10 * 60 * 1000).unref?.();
+    // Keep finished run in memory briefly for quick re-reads, then rely on disk history
+    scheduleRunEvict(run.id);
   }
 
   async function executeRetryAccount(entry, item, targetLayers, prevLayers) {
@@ -448,11 +456,7 @@ export function createProbeRunner({
     run.finishedAt = new Date().toISOString();
     storage?.appendRun(run);
     emit(run.id, "run_done", run);
-
-    setTimeout(() => {
-      const e = activeRuns.get(run.id);
-      if (e && e.listeners.size === 0) activeRuns.delete(run.id);
-    }, 10 * 60 * 1000).unref?.();
+    scheduleRunEvict(run.id);
   }
 
   function retryRun(runId, params = {}) {
