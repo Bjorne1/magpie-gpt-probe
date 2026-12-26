@@ -9,6 +9,7 @@ import {
 import {
   buildGatewayHeaders,
   consumeSseStream,
+  createStreamTimeoutController,
   extractUsageSummary,
   mergeUsage,
   qualifyModel,
@@ -126,7 +127,8 @@ async function runChallengeRequest({
   protocol,
   effort,
   challenge,
-  timeoutMs = 90000,
+  timeoutMs = 180000,
+  idleTimeoutMs = 60000,
   signal,
   onChunk,
 }) {
@@ -150,32 +152,32 @@ async function runChallengeRequest({
         ...(effort && effort !== "none" ? { reasoning_effort: effort } : {}),
       };
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs);
-  const onOuterAbort = () => ctrl.abort(signal.reason || new Error("Cancelled"));
-  if (signal) {
-    if (signal.aborted) {
-      clearTimeout(timer);
-      return {
-        id: challenge.id,
-        expected_count: challenge.expected_count,
-        state: "cancelled",
-        count: 0,
-        text: "",
-        error: "Cancelled",
-        elapsedMs: 0,
-      };
-    }
-    signal.addEventListener("abort", onOuterAbort, { once: true });
+  if (signal?.aborted) {
+    return {
+      id: challenge.id,
+      expected_count: challenge.expected_count,
+      state: "cancelled",
+      count: 0,
+      text: "",
+      error: "Cancelled",
+      elapsedMs: 0,
+    };
   }
+
+  const timeoutCtrl = createStreamTimeoutController({
+    idleTimeoutMs,
+    maxTimeoutMs: timeoutMs,
+    signal,
+  });
 
   try {
     const res = await fetch(url, {
       method: "POST",
       headers: buildGatewayHeaders({ apiKey, pin, acceptSse: true }),
       body: JSON.stringify(body),
-      signal: ctrl.signal,
+      signal: timeoutCtrl.signal,
     });
+    timeoutCtrl.touch();
 
     if (!res.ok) {
       const errMsg = await readErrorBody(res);
@@ -248,7 +250,8 @@ async function runChallengeRequest({
           }
           return true;
         },
-        ctrl.signal
+        timeoutCtrl.signal,
+        timeoutCtrl.touch
       );
     } else {
       const json = await res.json().catch(() => null);
@@ -302,6 +305,7 @@ async function runChallengeRequest({
       error: nums.length >= minNeeded ? null : `有效数字不足 (${nums.length}/${minNeeded})`,
     };
   } catch (err) {
+    const realErr = timeoutCtrl.getAbortError(err);
     return {
       id: challenge.id,
       expected_count: challenge.expected_count,
@@ -309,11 +313,10 @@ async function runChallengeRequest({
       count: 0,
       text: "",
       elapsedMs: Date.now() - startedAt,
-      error: String(err?.message || err),
+      error: String(realErr?.message || realErr),
     };
   } finally {
-    clearTimeout(timer);
-    if (signal) signal.removeEventListener("abort", onOuterAbort);
+    timeoutCtrl.cleanup();
   }
 }
 

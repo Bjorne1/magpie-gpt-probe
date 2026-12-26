@@ -2,6 +2,7 @@ import { DEFAULT_L3_PROMPT } from "./config.mjs";
 import {
   buildGatewayHeaders,
   consumeSseStream,
+  createStreamTimeoutController,
   extractUsageSummary,
   qualifyModel,
   readErrorBody,
@@ -91,7 +92,8 @@ export async function runL3Visual({
   protocol = "responses",
   effort = "medium",
   prompt = DEFAULT_L3_PROMPT,
-  timeoutMs = 150000,
+  timeoutMs = 600000,
+  idleTimeoutMs = 90000,
   signal,
   onProgress,
 }) {
@@ -117,16 +119,15 @@ export async function runL3Visual({
         ...(effort && effort !== "none" ? { reasoning_effort: effort } : {}),
       };
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs);
-  const onOuterAbort = () => ctrl.abort(signal.reason || new Error("Cancelled"));
-  if (signal) {
-    if (signal.aborted) {
-      clearTimeout(timer);
-      return { status: "error", error: "Cancelled", elapsedMs: 0 };
-    }
-    signal.addEventListener("abort", onOuterAbort, { once: true });
+  if (signal?.aborted) {
+    return { status: "error", error: "Cancelled", elapsedMs: 0 };
   }
+
+  const timeoutCtrl = createStreamTimeoutController({
+    idleTimeoutMs,
+    maxTimeoutMs: timeoutMs,
+    signal,
+  });
 
   onProgress?.({ stage: "l3", step: "generating", message: `生成视觉动画中 (effort=${effort})…` });
 
@@ -135,8 +136,9 @@ export async function runL3Visual({
       method: "POST",
       headers: buildGatewayHeaders({ apiKey, pin, acceptSse: true }),
       body: JSON.stringify(body),
-      signal: ctrl.signal,
+      signal: timeoutCtrl.signal,
     });
+    timeoutCtrl.touch();
 
     if (!res.ok) {
       const errMsg = await readErrorBody(res);
@@ -187,16 +189,29 @@ export async function runL3Visual({
             const now = Date.now();
             if (now - lastEmit >= 350) {
               lastEmit = now;
+              const sec = Math.round((now - startedAt) / 1000);
               onProgress?.({
                 stage: "l3",
                 step: "generating",
-                message: `接收 HTML 中 (${rawText.length.toLocaleString()} 字符)…`,
+                message: `接收 HTML 中 (${rawText.length.toLocaleString()} 字符 · ${sec}s)…`,
+              });
+            }
+          } else if (!rawText) {
+            const now = Date.now();
+            if (now - lastEmit >= 1000) {
+              lastEmit = now;
+              const sec = Math.round((now - startedAt) / 1000);
+              onProgress?.({
+                stage: "l3",
+                step: "generating",
+                message: `思考推理中 (effort=${effort} · ${sec}s)…`,
               });
             }
           }
           return true;
         },
-        ctrl.signal
+        timeoutCtrl.signal,
+        timeoutCtrl.touch
       );
     } else {
       const json = await res.json().catch(() => null);
@@ -244,13 +259,13 @@ export async function runL3Visual({
       error: streamError || (stats.hasSvg ? null : "输出中未检测到 <svg> 元素"),
     };
   } catch (err) {
+    const realErr = timeoutCtrl.getAbortError(err);
     return {
       status: "error",
-      error: String(err?.message || err),
+      error: String(realErr?.message || realErr),
       elapsedMs: Date.now() - startedAt,
     };
   } finally {
-    clearTimeout(timer);
-    if (signal) signal.removeEventListener("abort", onOuterAbort);
+    timeoutCtrl.cleanup();
   }
 }

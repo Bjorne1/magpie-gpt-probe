@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isGptRelatedAccount, isStandardGptModel } from "../src/gateway.mjs";
 import { evaluateL1Verdict } from "../src/l1-probe.mjs";
-import { extractHtmlArtifact, inspectHtmlArtifact } from "../src/l3-visual.mjs";
+import { extractHtmlArtifact, inspectHtmlArtifact, runL3Visual } from "../src/l3-visual.mjs";
 import { createProbeRunner } from "../src/runner.mjs";
 import { startProbeServer } from "../src/server.mjs";
 import { createStorage } from "../src/storage.mjs";
@@ -1117,6 +1117,88 @@ describe("Per-layer and batch retry", () => {
       expect(missingRes.status).toBe(404);
     } finally {
       srv.close();
+      mockGateway.close();
+    }
+  });
+});
+
+describe("L3 streaming idle timeout and hard cap", () => {
+  test("keeps alive past idleTimeoutMs when SSE chunks arrive steadily, and aborts when stream stalls", async () => {
+    let mode = "steady";
+    const mockGateway = http.createServer(async (req, res) => {
+      for await (const _ of req) {}
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(
+        `data: ${JSON.stringify({
+          type: "response.created",
+          response: { model: "gpt-6.3-astra" },
+        })}\n\n`
+      );
+
+      if (mode === "steady") {
+        const chunks = [
+          "<!doctype html><html><body>",
+          "<svg><circle cx='10' cy='10' r='5'/>",
+          "</svg></body></html>",
+        ];
+        for (const chunk of chunks) {
+          await new Promise((r) => setTimeout(r, 45));
+          res.write(
+            `data: ${JSON.stringify({ type: "response.output_text.delta", delta: chunk })}\n\n`
+          );
+        }
+        await new Promise((r) => setTimeout(r, 45));
+        res.write(
+          `data: ${JSON.stringify({
+            type: "response.completed",
+            response: {
+              model: "gpt-6.3-astra",
+              usage: { input_tokens: 10, output_tokens: 20, total_tokens: 30 },
+            },
+          })}\n\n`
+        );
+        res.write("data: [DONE]\n\n");
+        res.end();
+      } else {
+        // Stall after initial event until client aborts
+        req.on("close", () => {
+          if (!res.writableEnded) res.end();
+        });
+      }
+    });
+
+    await new Promise((r) => mockGateway.listen(0, "127.0.0.1", r));
+    const gwPort = mockGateway.address().port;
+
+    try {
+      // Total stream duration ~180ms > idleTimeoutMs (100ms), must succeed because chunks reset idle timer
+      mode = "steady";
+      const okRes = await runL3Visual({
+        gatewayUrl: `http://127.0.0.1:${gwPort}`,
+        provider: "codex",
+        pin: "codex/1",
+        model: "gpt-6.3-astra",
+        protocol: "responses",
+        idleTimeoutMs: 100,
+        timeoutMs: 2000,
+      });
+      expect(okRes.status).toBe("ok");
+      expect(okRes.stats.hasSvg).toBe(true);
+
+      // Stalled stream must abort promptly at idleTimeoutMs with clear message
+      mode = "stall";
+      const stallRes = await runL3Visual({
+        gatewayUrl: `http://127.0.0.1:${gwPort}`,
+        provider: "codex",
+        pin: "codex/1",
+        model: "gpt-6.3-astra",
+        protocol: "responses",
+        idleTimeoutMs: 100,
+        timeoutMs: 2000,
+      });
+      expect(stallRes.status).toBe("error");
+      expect(stallRes.error).toContain("Stream idle timeout after 100ms");
+    } finally {
       mockGateway.close();
     }
   });

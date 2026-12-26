@@ -82,10 +82,82 @@ export async function fetchMagpieAccounts({ gatewayUrl, apiKey = "", signal } = 
 }
 
 /**
- * Fast incremental SSE line parser over a ReadableStream<Uint8Array>.
- * Supports immediate abort via onData returning `false`.
+ * Creates an AbortController with both an idle (inactivity) timeout that resets
+ * whenever stream activity occurs and a hard upper bound timeout.
  */
-export async function consumeSseStream(response, onData, signal) {
+export function createStreamTimeoutController({
+  idleTimeoutMs = 90_000,
+  maxTimeoutMs = 600_000,
+  signal,
+} = {}) {
+  const ctrl = new AbortController();
+  let idleTimer = null;
+  let maxTimer = null;
+
+  const clearTimers = () => {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+    if (maxTimer) {
+      clearTimeout(maxTimer);
+      maxTimer = null;
+    }
+  };
+
+  const armIdle = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    if (idleTimeoutMs > 0 && !ctrl.signal.aborted) {
+      idleTimer = setTimeout(() => {
+        ctrl.abort(new Error(`Stream idle timeout after ${idleTimeoutMs}ms`));
+      }, idleTimeoutMs);
+    }
+  };
+
+  const onOuterAbort = () => {
+    clearTimers();
+    ctrl.abort(signal.reason || new Error("Cancelled"));
+  };
+
+  if (signal) {
+    if (signal.aborted) {
+      ctrl.abort(signal.reason || new Error("Cancelled"));
+    } else {
+      signal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+  }
+
+  if (!ctrl.signal.aborted) {
+    armIdle();
+    if (maxTimeoutMs > 0) {
+      maxTimer = setTimeout(() => {
+        ctrl.abort(new Error(`Timeout after ${maxTimeoutMs}ms`));
+      }, maxTimeoutMs);
+    }
+  }
+
+  return {
+    signal: ctrl.signal,
+    touch: armIdle,
+    getAbortError(fallbackErr) {
+      if (ctrl.signal.aborted && ctrl.signal.reason) {
+        return ctrl.signal.reason;
+      }
+      return fallbackErr;
+    },
+    cleanup() {
+      clearTimers();
+      if (signal) signal.removeEventListener("abort", onOuterAbort);
+    },
+  };
+}
+
+/**
+ * Fast incremental SSE line parser over a ReadableStream<Uint8Array>.
+ * Supports immediate abort via onData returning `false` and an optional
+ * `onActivity` callback invoked whenever raw stream bytes arrive.
+ */
+export async function consumeSseStream(response, onData, signal, onActivity) {
   if (!response.body) return;
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -99,6 +171,9 @@ export async function consumeSseStream(response, onData, signal) {
       }
       const { value, done } = await reader.read();
       if (done) break;
+      if (value && value.byteLength > 0) {
+        onActivity?.();
+      }
       buffer += decoder.decode(value, { stream: true });
 
       let nlIdx;
