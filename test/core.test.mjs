@@ -9,6 +9,11 @@ import { extractHtmlArtifact, inspectHtmlArtifact } from "../src/l3-visual.mjs";
 import { createProbeRunner } from "../src/runner.mjs";
 import { startProbeServer } from "../src/server.mjs";
 import { createStorage } from "../src/storage.mjs";
+import {
+  buildLayerComparison,
+  extractLayerMetrics,
+  summarizeRunHistoryTokens,
+} from "../src/token-analysis.mjs";
 import { PROBE_WAV_BASE64, PROBE_WAV_BUFFER, PROBE_WAV_BYTES } from "../src/wav.mjs";
 
 const tempDirs = [];
@@ -298,6 +303,10 @@ describe("HTTP server + mock Magpie gateway integration", () => {
         }),
       }).then((r) => r.json());
 
+      const assetRes = await fetch(`${srv.url}/token-analysis.js`);
+      expect(assetRes.status).toBe(200);
+      expect(await assetRes.text()).toContain("TokenAnalysis");
+
       // Wait for completion via SSE
       const sseRes = await fetch(`${srv.url}/api/probe/${started.runId}/events`);
       const sseText = await sseRes.text();
@@ -313,5 +322,243 @@ describe("HTTP server + mock Magpie gateway integration", () => {
       srv.close();
       mockGateway.close();
     }
+  });
+});
+
+describe("Token & latency comparative analysis", () => {
+  const makeUsage = (input, cached, reasoning, output) => ({
+    inputTokens: input,
+    cachedTokens: cached,
+    uncachedInputTokens: Math.max(0, input - cached),
+    reasoningTokens: reasoning,
+    outputTokens: output,
+    totalTokens: input + output,
+  });
+
+  test("auto-matches historical official baseline and flags prompt injection & wrapper mismatch", () => {
+    const histOfficialRun = {
+      id: "run-official",
+      createdAt: "2026-12-26T01:24:27.000Z",
+      config: {
+        model: "gpt-6.3-astra",
+        protocol: "responses",
+        l12Effort: "low",
+        layers: { l1: false, l2: true, l3: false },
+      },
+      items: [
+        {
+          pin: "codex/acc1",
+          provider: "codex",
+          label: "official",
+          official: true,
+          verdict: "ok",
+          verdictLabel: "正常",
+          l2: {
+            status: "ok",
+            protocol: "responses",
+            rounds: 3,
+            elapsedMs: 18500,
+            samples: [
+              { usage: makeUsage(4200, 3584, 150, 400) },
+              { usage: makeUsage(4200, 3584, 150, 400) },
+              { usage: makeUsage(4200, 3584, 150, 400) },
+            ],
+            usage: makeUsage(12600, 10752, 450, 1200),
+          },
+          usage: makeUsage(12600, 10752, 450, 1200),
+        },
+      ],
+    };
+
+    const currentThirdRun = {
+      id: "run-third",
+      createdAt: "2026-12-26T02:11:58.000Z",
+      config: {
+        model: "gpt-6.3-astra",
+        protocol: "responses",
+        l12Effort: "low",
+        layers: { l1: false, l2: true, l3: false },
+      },
+      items: [
+        {
+          pin: "jws-0-09/k1",
+          provider: "jws-0-09",
+          label: "k1",
+          official: false,
+          verdict: "ok",
+          verdictLabel: "正常",
+          l2: {
+            status: "ok",
+            protocol: "responses",
+            rounds: 3,
+            elapsedMs: 22800,
+            samples: [
+              { usage: makeUsage(5500, 5120, 140, 415) },
+              { usage: makeUsage(5500, 5120, 140, 415) },
+              { usage: makeUsage(5500, 5120, 140, 415) },
+            ],
+            usage: makeUsage(16500, 15360, 420, 1245),
+          },
+          usage: makeUsage(16500, 15360, 420, 1245),
+        },
+        {
+          pin: "xiao-gpt/k1",
+          provider: "xiao-gpt",
+          label: "k1",
+          official: false,
+          verdict: "ok",
+          verdictLabel: "正常",
+          l2: {
+            status: "ok",
+            protocol: "responses",
+            rounds: 3,
+            elapsedMs: 26300,
+            samples: [
+              { usage: makeUsage(3200, 2816, 140, 431) },
+              { usage: makeUsage(3200, 2816, 140, 431) },
+              { usage: makeUsage(3200, 2816, 140, 431) },
+            ],
+            usage: makeUsage(9600, 8448, 420, 1293),
+          },
+          usage: makeUsage(9600, 8448, 420, 1293),
+        },
+      ],
+    };
+
+    const comp = buildLayerComparison(currentThirdRun, [currentThirdRun, histOfficialRun], "l2");
+    expect(comp.baseline.kind).toBe("history_official");
+    expect(comp.baseline.provider).toBe("codex");
+    expect(comp.rows[0].isBaseline).toBe(true);
+    expect(comp.rows[0].source).toBe("history_baseline");
+
+    const jwsRow = comp.rows.find((r) => r.provider === "jws-0-09");
+    expect(jwsRow.flags.some((f) => f.code === "input_high" && f.label === "疑似固定前缀注入")).toBe(true);
+
+    const xiaoRow = comp.rows.find((r) => r.provider === "xiao-gpt");
+    expect(xiaoRow.flags.some((f) => f.code === "input_low")).toBe(true);
+  });
+
+  test("normalizes L2 per-round metrics when some rounds lack usage", () => {
+    const item = {
+      l2: {
+        status: "ok",
+        rounds: 3,
+        elapsedMs: 12000,
+        samples: [
+          { usage: makeUsage(5000, 4000, 100, 300) },
+          { usage: null },
+          { usage: makeUsage(5000, 4000, 100, 300) },
+        ],
+        usage: makeUsage(10000, 8000, 200, 600),
+      },
+    };
+    const m = extractLayerMetrics(item, "l2");
+    expect(m.usageRounds).toBe(2);
+    expect(m.totalRounds).toBe(3);
+    expect(m.metricInput).toBe(5000);
+    expect(m.metricReasoning).toBe(100);
+  });
+
+  test("flags reasoning downgrade, terse L3 output, and merges historical peers", () => {
+    const oldPeerRun = {
+      id: "run-old-peer",
+      createdAt: "2026-12-25T10:00:00.000Z",
+      config: {
+        model: "gpt-6.3-astra",
+        protocol: "responses",
+        l3Effort: "medium",
+        layers: { l1: false, l2: false, l3: true },
+      },
+      items: [
+        {
+          pin: "hist-vendor/1",
+          provider: "hist-vendor",
+          label: "v1",
+          official: false,
+          verdict: "ok",
+          verdictLabel: "正常",
+          l3: {
+            status: "ok",
+            protocol: "responses",
+            elapsedMs: 30000,
+            usage: makeUsage(4000, 3000, 1000, 2600),
+          },
+          usage: makeUsage(4000, 3000, 1000, 2600),
+        },
+      ],
+    };
+
+    const currentRun = {
+      id: "run-l3",
+      createdAt: "2026-12-26T03:00:00.000Z",
+      config: {
+        model: "gpt-6.3-astra",
+        protocol: "responses",
+        l3Effort: "medium",
+        layers: { l1: false, l2: false, l3: true },
+      },
+      items: [
+        {
+          pin: "codex/1",
+          provider: "codex",
+          label: "official",
+          official: true,
+          verdict: "ok",
+          verdictLabel: "正常",
+          l3: {
+            status: "ok",
+            protocol: "responses",
+            elapsedMs: 28000,
+            usage: makeUsage(4000, 3000, 1200, 2800),
+          },
+          usage: makeUsage(4000, 3000, 1200, 2800),
+        },
+        {
+          pin: "cheap/1",
+          provider: "cheap",
+          label: "c1",
+          official: false,
+          verdict: "ok",
+          verdictLabel: "正常",
+          l3: {
+            status: "ok",
+            protocol: "responses",
+            elapsedMs: 9000,
+            usage: makeUsage(4100, 0, 100, 500),
+          },
+          usage: makeUsage(4100, 0, 100, 500),
+        },
+      ],
+    };
+
+    const comp = buildLayerComparison(currentRun, [currentRun, oldPeerRun], "l3", {
+      includeHistoryPeers: true,
+    });
+    expect(comp.baseline.kind).toBe("current_official");
+    expect(comp.historyPeersAvailable).toBe(1);
+    expect(comp.rows.some((r) => r.source === "history_peer" && r.provider === "hist-vendor")).toBe(true);
+
+    const cheapRow = comp.rows.find((r) => r.provider === "cheap");
+    expect(cheapRow.flags.some((f) => f.code === "reasoning_low")).toBe(true);
+    expect(cheapRow.flags.some((f) => f.code === "output_low")).toBe(true);
+    expect(cheapRow.flags.some((f) => f.code === "cache_miss")).toBe(true);
+  });
+
+  test("summarizes per-account token range for history table", () => {
+    const multi = summarizeRunHistoryTokens({
+      items: [
+        { pin: "a/1", provider: "a", label: "1", usage: { totalTokens: 17745 } },
+        { pin: "b/1", provider: "b", label: "1", usage: { totalTokens: 10893 } },
+        { pin: "c/1", provider: "c", label: "1", usage: { totalTokens: 17732 } },
+      ],
+    });
+    expect(multi.single).toBe(false);
+    expect(multi.display).toBe("10.9k ~ 17.7k");
+
+    const single = summarizeRunHistoryTokens({
+      items: [{ pin: "codex/1", provider: "codex", label: "1", usage: { totalTokens: 13800 } }],
+    });
+    expect(single.single).toBe(true);
+    expect(single.display).toBe("13,800");
   });
 });

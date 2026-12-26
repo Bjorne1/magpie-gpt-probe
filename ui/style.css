@@ -543,6 +543,151 @@ html, body {
   line-height: 1.45;
 }
 .stage-detail b { color: var(--fg); }
+.stage-tok {
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--border);
+  font-size: 11px;
+  color: var(--muted-fg);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+/* Token comparative analysis panel */
+.analysis-box {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--card);
+  margin-bottom: 12px;
+  overflow: hidden;
+}
+.analysis-head {
+  padding: 9px 13px;
+  background: var(--muted);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.analysis-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 650;
+}
+.analysis-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.layer-switch {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--card);
+}
+.layer-switch button {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--muted-fg);
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+}
+.layer-switch button + button {
+  border-left: 1px solid var(--border);
+}
+.layer-switch button.active {
+  background: var(--primary);
+  color: var(--primary-fg);
+}
+.analysis-table-wrap {
+  overflow-x: auto;
+}
+.analysis-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.analysis-table th, .analysis-table td {
+  text-align: left;
+  padding: 8px 11px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+.analysis-table tr:last-child td {
+  border-bottom: none;
+}
+.analysis-table th {
+  font-size: 11px;
+  color: var(--muted-fg);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.analysis-table td.num, .analysis-table th.num {
+  text-align: right;
+  white-space: nowrap;
+}
+.analysis-row-baseline {
+  background: var(--official-bg);
+}
+.analysis-row-history {
+  background: rgba(100, 116, 139, 0.05);
+}
+.analysis-provider {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+}
+.analysis-sub {
+  font-size: 10.5px;
+  color: var(--muted-fg);
+  font-weight: 400;
+}
+.cell-main {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.cell-sub {
+  font-size: 10.5px;
+  color: var(--muted-fg);
+  margin-top: 1px;
+}
+.delta-warn { color: var(--warn); font-weight: 600; }
+.delta-info { color: var(--official); font-weight: 600; }
+.delta-muted { color: var(--muted-fg); }
+.diag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+.b-info { background: var(--official-bg); color: var(--official); }
+.drift-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px dashed var(--border);
+  color: var(--muted-fg);
+  cursor: help;
+}
 
 .gallery {
   display: grid;

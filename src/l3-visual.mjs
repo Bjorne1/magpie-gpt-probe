@@ -234,6 +234,7 @@ export async function runL3Visual({
 
     return {
       status,
+      protocol: isResponses ? "responses" : "chat",
       html,
       stats,
       responseModel,

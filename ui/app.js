@@ -35,6 +35,8 @@
     history: [],
     eventSource: null,
     activeTab: "report",
+    analysisLayer: null,
+    includeHistoryPeers: false,
     modalHtml: "",
     modalFilename: "frog-bike.html",
   };
@@ -325,7 +327,54 @@
     return `${u.totalTokens.toLocaleString()}${cached}`;
   }
 
-  function renderStageL1(l1) {
+  function formatShortTime(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function formatDeltaText(diff, pct) {
+    if (diff === null || diff === undefined) return "";
+    const sign = diff > 0 ? "+" : "";
+    const pctText =
+      pct !== null && pct !== undefined && Number.isFinite(pct)
+        ? ` (${pct > 0 ? "+" : ""}${Math.round(pct * 100)}%)`
+        : "";
+    return `${sign}${diff.toLocaleString()}${pctText}`;
+  }
+
+  function renderFlagBadges(flags) {
+    if (!flags || flags.length === 0) return "";
+    return flags
+      .map((f) => {
+        const cls = f.severity === "warn" ? "b-warn" : "b-info";
+        return `<span class="badge ${cls}" title="${esc(f.detail || f.label)}">${esc(f.label)}</span>`;
+      })
+      .join("");
+  }
+
+  function renderStageTokenFooter(metrics, flags) {
+    if (!metrics) return "";
+    if (!metrics.hasUsage) {
+      return `<div class="stage-tok"><span>Usage 未返回</span>${renderFlagBadges(flags)}</div>`;
+    }
+    const prefix = metrics.perRoundNormalized
+      ? `单轮均值 (${metrics.usageRounds}/${metrics.totalRounds}轮): `
+      : "";
+    const cachePart = metrics.metricCached
+      ? ` (缓存 ${Math.round(metrics.cacheHitRate * 100)}%)`
+      : "";
+    const parts = [
+      `${prefix}输入 <b>${metrics.metricInput.toLocaleString()}</b>${cachePart}`,
+      `思考 <b>${metrics.metricReasoning.toLocaleString()}</b>`,
+      `输出 <b>${metrics.metricVisibleOutput.toLocaleString()}</b>`,
+    ];
+    return `<div class="stage-tok"><span>${parts.join(" · ")}</span>${renderFlagBadges(flags)}</div>`;
+  }
+
+  function renderStageL1(l1, diag) {
     if (!l1) return `<div class="stage-box"><div class="stage-title"><span>L1 硬探针</span><span class="badge b-skip">等待中</span></div><div class="stage-detail">等待执行…</div></div>`;
     if (l1.status === "disabled") return `<div class="stage-box"><div class="stage-title"><span>L1 硬探针</span><span class="badge b-skip">未勾选</span></div><div class="stage-detail">—</div></div>`;
 
@@ -354,11 +403,12 @@
           top_p: ${topPText}${l1.serviceTier ? ` · tier: ${esc(l1.serviceTier)}` : ""}<br>
           ${audioLine}
         </div>
+        ${renderStageTokenFooter(diag?.metrics, diag?.flags)}
       </div>
     `;
   }
 
-  function renderStageL2(l2) {
+  function renderStageL2(l2, diag) {
     if (!l2) return `<div class="stage-box"><div class="stage-title"><span>L2 行为指纹</span><span class="badge b-skip">等待中</span></div><div class="stage-detail">等待执行…</div></div>`;
     if (l2.status === "disabled") return `<div class="stage-box"><div class="stage-title"><span>L2 行为指纹</span><span class="badge b-skip">未勾选</span></div><div class="stage-detail">—</div></div>`;
     if (l2.status === "skipped") {
@@ -390,11 +440,12 @@
         <div class="stage-detail">
           ${topList || esc(l2.summary || l2.error || "无排名")}
         </div>
+        ${renderStageTokenFooter(diag?.metrics, diag?.flags)}
       </div>
     `;
   }
 
-  function renderStageL3(l3, pin) {
+  function renderStageL3(l3, pin, diag) {
     if (!l3) return `<div class="stage-box"><div class="stage-title"><span>L3 视觉盲测</span><span class="badge b-skip">等待中</span></div><div class="stage-detail">等待执行…</div></div>`;
     if (l3.status === "disabled") return `<div class="stage-box"><div class="stage-title"><span>L3 视觉盲测</span><span class="badge b-skip">未勾选</span></div><div class="stage-detail">—</div></div>`;
     if (l3.status === "skipped") {
@@ -414,6 +465,212 @@
           SVG 元素: <b>${st.svgElements || 0}</b> · 动画: <b>${st.hasAnimation ? "有" : "未检测到"}</b> · ${st.lineCount || 0} 行<br>
           <button class="btn btn-xs" type="button" data-open-gallery="${esc(pin)}" style="margin-top:4px">查看动画对比 →</button>
         </div>
+        ${renderStageTokenFooter(diag?.metrics, diag?.flags)}
+      </div>
+    `;
+  }
+
+  function buildDriftTooltip(driftHistory, perRound) {
+    if (!driftHistory || driftHistory.length === 0) return "";
+    const unit = perRound ? "单轮" : "合计";
+    return [
+      `同配置历史记录（最近 ${driftHistory.length} 次，${unit}）：`,
+      ...driftHistory.map((h) => {
+        const m = h.metrics;
+        const cache = m.metricCached ? ` / 缓存 ${Math.round(m.cacheHitRate * 100)}%` : "";
+        return `${formatShortTime(h.createdAt)} · 输入 ${m.metricInput.toLocaleString()}${cache} · 思考 ${m.metricReasoning.toLocaleString()} · 总计 ${m.metricTotal.toLocaleString()} · ${formatMs(m.elapsedMs)}`;
+      }),
+    ].join("\n");
+  }
+
+  function renderAnalysisPanel(run, enabledLayers, comparisons) {
+    if (!enabledLayers.length) return "";
+    const activeLayer =
+      state.analysisLayer && enabledLayers.includes(state.analysisLayer)
+        ? state.analysisLayer
+        : enabledLayers[enabledLayers.length - 1];
+    state.analysisLayer = activeLayer;
+
+    const comp = comparisons[activeLayer];
+    if (!comp || comp.rows.length === 0) return "";
+
+    const layerLabel = activeLayer.toUpperCase();
+    const isL2 = activeLayer === "l2";
+    const base = comp.baseline;
+
+    let basePill = `<span class="pill-subtle">无官方基准</span>`;
+    if (base.kind === "current_official") {
+      basePill = `<span class="badge b-official">基准: ${esc(base.provider)} (本次官方)</span>`;
+    } else if (base.kind === "history_official") {
+      basePill = `<span class="badge b-official" title="自动匹配历史上最近一次同模型/同层/同协议与 effort 的官方记录">基准: ${esc(base.provider)} (历史 ${esc(formatShortTime(base.createdAt))})</span>`;
+    } else if (base.kind === "peer_median") {
+      basePill = `<span class="pill-subtle" title="当前与历史均无同配置官方记录，以组内中位数作为横向参考">无官方基准 · 组内中位数参考</span>`;
+    }
+
+    const layerSwitchHtml =
+      enabledLayers.length > 1
+        ? `<div class="layer-switch">${enabledLayers
+            .map(
+              (l) =>
+                `<button type="button" data-analysis-layer="${l}" class="${
+                  l === activeLayer ? "active" : ""
+                }">${l.toUpperCase()}</button>`
+            )
+            .join("")}</div>`
+        : "";
+
+    const histBtnHtml =
+      comp.historyPeersAvailable > 0 || state.includeHistoryPeers
+        ? `<button type="button" class="chip-toggle ${
+            state.includeHistoryPeers ? "on" : ""
+          }" data-toggle-history-peers="1" title="将历史上同模型/同层/同协议与 effort 测过的其他服务商最近一次结果合并进对比表">${
+            state.includeHistoryPeers
+              ? `已合并历史 (${comp.historyPeersAvailable})`
+              : `合并历史服务商 (+${comp.historyPeersAvailable})`
+          }</button>`
+        : "";
+
+    const rowsHtml = comp.rows
+      .map((row) => {
+        const m = row.metrics;
+        const d = row.deltas || {};
+        const rowCls = row.isBaseline
+          ? "analysis-row-baseline"
+          : row.source === "history_peer"
+          ? "analysis-row-history"
+          : "";
+
+        const sourceBadge = row.isBaseline
+          ? `<span class="badge b-official">${row.source === "history_baseline" ? "历史基准" : "官方基准"}</span>`
+          : row.source === "history_peer"
+          ? `<span class="badge b-skip">历史 ${esc(formatShortTime(row.createdAt))}</span>`
+          : `<span class="badge ${row.official ? "b-official" : "b-third"}">${row.official ? "官方" : "第三方"}</span>`;
+
+        const timeTag =
+          row.source === "history_baseline"
+            ? `<span class="analysis-sub">${esc(formatShortTime(row.createdAt))}</span>`
+            : "";
+
+        const driftTag =
+          row.driftHistory && row.driftHistory.length > 0
+            ? `<span class="drift-pill" title="${esc(buildDriftTooltip(row.driftHistory, isL2))}">历次 ${row.driftHistory.length}</span>`
+            : "";
+
+        const inputDeltaCls =
+          row.flags.some((f) => f.code === "input_high")
+            ? "delta-warn"
+            : row.flags.some((f) => f.code === "input_low")
+            ? "delta-info"
+            : "delta-muted";
+        const reasoningDeltaCls = row.flags.some((f) => f.code === "reasoning_low")
+          ? "delta-warn"
+          : "delta-muted";
+        const outputDeltaCls = row.flags.some((f) => f.code === "output_low")
+          ? "delta-warn"
+          : "delta-muted";
+
+        const cacheSub = m.hasUsage
+          ? m.metricCached > 0
+            ? `缓存 ${m.metricCached.toLocaleString()} (${Math.round(m.cacheHitRate * 100)}%)`
+            : "缓存 0"
+          : "—";
+
+        const inputDeltaHtml =
+          !row.isBaseline && d.inputDiff !== null
+            ? `<div class="cell-sub ${inputDeltaCls}">${esc(formatDeltaText(d.inputDiff, d.inputPct))}</div>`
+            : "";
+
+        const reasoningDeltaHtml =
+          !row.isBaseline && d.reasoningDiff !== null && (base.metrics?.metricReasoning || 0) >= 100
+            ? `<div class="cell-sub ${reasoningDeltaCls}">${esc(formatDeltaText(d.reasoningDiff, d.reasoningPct))}</div>`
+            : "";
+
+        const outputDeltaHtml =
+          !row.isBaseline && activeLayer === "l3" && d.visibleOutputDiff !== null
+            ? `<div class="cell-sub ${outputDeltaCls}">${esc(formatDeltaText(d.visibleOutputDiff, d.visibleOutputPct))}</div>`
+            : "";
+
+        const totalSub =
+          isL2 && m.hasUsage
+            ? `<div class="cell-sub">合计 ${m.totalTokens.toLocaleString()} (${m.usageRounds}/${m.totalRounds}轮)</div>`
+            : !row.isBaseline && d.totalRatio
+            ? `<div class="cell-sub">${d.totalRatio.toFixed(2)}x</div>`
+            : "";
+
+        const diagHtml =
+          row.flags.length > 0
+            ? `<div class="diag-list">${renderFlagBadges(row.flags)}</div>`
+            : row.isBaseline
+            ? `<span class="analysis-sub">参考基准</span>`
+            : base.kind !== "none" && m.hasUsage
+            ? `<span class="badge b-ok">与基准一致</span>`
+            : `<span class="analysis-sub">—</span>`;
+
+        return `
+          <tr class="${rowCls}">
+            <td>
+              <div class="analysis-provider">
+                <span>${esc(row.provider)} / ${esc(row.label)}</span>
+                ${sourceBadge}
+                ${timeTag}
+                ${driftTag}
+              </div>
+            </td>
+            <td><span class="badge ${verdictBadgeClass(row.verdict)}">${esc(row.verdictLabel || row.verdict)}</span></td>
+            <td class="num mono">${formatMs(m.elapsedMs)}</td>
+            <td class="num">
+              <div class="cell-main">${m.hasUsage ? m.metricInput.toLocaleString() : "—"}</div>
+              <div class="cell-sub">${esc(cacheSub)}</div>
+              ${inputDeltaHtml}
+            </td>
+            <td class="num">
+              <div class="cell-main">${m.hasUsage ? m.metricReasoning.toLocaleString() : "—"}</div>
+              ${reasoningDeltaHtml}
+            </td>
+            <td class="num">
+              <div class="cell-main">${m.hasUsage ? m.metricVisibleOutput.toLocaleString() : "—"}</div>
+              ${outputDeltaHtml}
+            </td>
+            <td class="num">
+              <div class="cell-main">${m.hasUsage ? m.metricTotal.toLocaleString() : "—"}</div>
+              ${totalSub}
+            </td>
+            <td>${diagHtml}</td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    return `
+      <div class="analysis-box">
+        <div class="analysis-head">
+          <div class="analysis-title">
+            <span>Token &amp; 耗时对比分析</span>
+            <span class="pill-subtle">${layerLabel} · ${esc(comp.protocol)} · effort=${esc(comp.effort)}${isL2 ? " · 单轮均值" : ""}</span>
+            ${basePill}
+          </div>
+          <div class="analysis-controls">
+            ${layerSwitchHtml}
+            ${histBtnHtml}
+          </div>
+        </div>
+        <div class="analysis-table-wrap">
+          <table class="analysis-table">
+            <thead>
+              <tr>
+                <th>服务商</th>
+                <th>判定</th>
+                <th class="num">耗时</th>
+                <th class="num">${isL2 ? "单轮输入 / 缓存" : "输入 / 缓存"}</th>
+                <th class="num">${isL2 ? "单轮思考" : "思考"}</th>
+                <th class="num">${isL2 ? "单轮输出" : "可见输出"}</th>
+                <th class="num">${isL2 ? "单轮总计" : "总计"}</th>
+                <th>Token 诊断</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>
       </div>
     `;
   }
@@ -432,7 +689,26 @@
         ? `检测中 (${doneCount}/${run.items.length}) · 模型 ${run.config.model}`
         : `已完成 · 模型 ${run.config.model} · ${new Date(run.createdAt).toLocaleTimeString()}`;
 
-    const html = `<div class="result-cards">${run.items
+    const enabledLayers = ["l1", "l2", "l3"].filter((l) => run.config?.layers?.[l]);
+    const comparisons = {};
+    const diagByPinLayer = new Map();
+    if (window.TokenAnalysis) {
+      for (const l of enabledLayers) {
+        const comp = window.TokenAnalysis.buildLayerComparison(run, state.history, l, {
+          includeHistoryPeers: state.includeHistoryPeers,
+        });
+        comparisons[l] = comp;
+        for (const r of comp.rows) {
+          if (r.source === "current") {
+            diagByPinLayer.set(`${r.pin}::${l}`, { metrics: r.metrics, flags: r.flags });
+          }
+        }
+      }
+    }
+
+    const analysisHtml = renderAnalysisPanel(run, enabledLayers, comparisons);
+
+    const html = `${analysisHtml}<div class="result-cards">${run.items
       .map((item) => {
         const statusBadge =
           item.status === "done"
@@ -459,9 +735,9 @@
               </div>
             </div>
             <div class="stage-grid">
-              ${renderStageL1(item.l1)}
-              ${renderStageL2(item.l2)}
-              ${renderStageL3(item.l3, item.pin)}
+              ${renderStageL1(item.l1, diagByPinLayer.get(`${item.pin}::l1`))}
+              ${renderStageL2(item.l2, diagByPinLayer.get(`${item.pin}::l2`))}
+              ${renderStageL3(item.l3, item.pin, diagByPinLayer.get(`${item.pin}::l3`))}
             </div>
           </div>
         `;
@@ -546,7 +822,19 @@
         const okN = items.filter((i) => i.verdict === "ok").length;
         const badN = items.filter((i) => i.verdict === "degraded" || i.verdict === "mismatch").length;
         const errN = items.filter((i) => i.verdict === "error" || i.verdict === "warn").length;
-        const totalTok = items.reduce((acc, i) => acc + (i.usage?.totalTokens || 0), 0);
+        const tokSummary = window.TokenAnalysis
+          ? window.TokenAnalysis.summarizeRunHistoryTokens(run)
+          : {
+              display: items.reduce((acc, i) => acc + (i.usage?.totalTokens || 0), 0).toLocaleString(),
+              perAccount: [],
+            };
+        const tokTip = tokSummary.perAccount
+          .map((a) => {
+            const cache = a.cachedTokens ? `，缓存 ${a.cachedTokens.toLocaleString()}` : "";
+            const reason = a.reasoningTokens ? `，思考 ${a.reasoningTokens.toLocaleString()}` : "";
+            return `${a.provider}/${a.label}: ${a.totalTokens.toLocaleString()} (输入 ${a.inputTokens.toLocaleString()}${cache}${reason})`;
+          })
+          .join("\n");
 
         const providerCounts = new Map();
         for (const it of items) {
@@ -567,7 +855,12 @@
                 : it.verdict === "mismatch" || it.verdict === "warn"
                 ? "dot-warn"
                 : "dot-skip";
-            const tip = `${it.provider} / ${it.label} · ${it.verdictLabel || it.status}`;
+            const tokPart = it.usage?.totalTokens
+              ? ` · Token ${it.usage.totalTokens.toLocaleString()}${
+                  it.usage.cachedTokens ? ` (缓存 ${it.usage.cachedTokens.toLocaleString()})` : ""
+                }`
+              : "";
+            const tip = `${it.provider} / ${it.label} · ${it.verdictLabel || it.status}${tokPart}`;
             return `<span class="hist-provider-tag" title="${esc(tip)}"><span class="dot ${dotCls}"></span>${esc(text)}</span>`;
           })
           .join("");
@@ -593,7 +886,7 @@
               ${errN ? `<span class="badge b-warn">失败/待定 ${errN}</span>` : ""}
               ${!okN && !badN && !errN ? `<span class="badge b-skip">${esc(run.status)}</span>` : ""}
             </td>
-            <td class="mono col-nowrap col-right">${totalTok.toLocaleString()}</td>
+            <td class="mono col-nowrap col-right" title="${esc(tokTip)}">${esc(tokSummary.display)}</td>
           </tr>
         `;
       })
@@ -608,7 +901,7 @@
             <th class="col-nowrap">模型</th>
             <th class="col-nowrap">检测层</th>
             <th class="col-nowrap">结果概览</th>
-            <th class="col-nowrap col-right">总 Token</th>
+            <th class="col-nowrap col-right">单账号 Token</th>
           </tr>
         </thead>
         <tbody>${rows}</tbody>
@@ -899,8 +1192,22 @@
   });
 
   el.reportContainer.addEventListener("click", (ev) => {
-    const btn = ev.target.closest("[data-open-gallery]");
-    if (btn) switchTab("gallery");
+    const galleryBtn = ev.target.closest("[data-open-gallery]");
+    if (galleryBtn) {
+      switchTab("gallery");
+      return;
+    }
+    const layerBtn = ev.target.closest("[data-analysis-layer]");
+    if (layerBtn) {
+      state.analysisLayer = layerBtn.dataset.analysisLayer;
+      if (state.currentRun) renderRunReport(state.currentRun);
+      return;
+    }
+    const histToggle = ev.target.closest("[data-toggle-history-peers]");
+    if (histToggle) {
+      state.includeHistoryPeers = !state.includeHistoryPeers;
+      if (state.currentRun) renderRunReport(state.currentRun);
+    }
   });
 
   el.historyContainer.addEventListener("click", (ev) => {

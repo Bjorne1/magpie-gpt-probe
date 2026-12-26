@@ -234,12 +234,13 @@ async function runChallengeRequest({
           if (delta) {
             rawText += delta;
             charsSinceCheck += delta.length;
-            // Relaxed early-stop: abort stream once we already collected expected_count valid numbers
-            if (rawText.length >= minCharsBeforeEarlyStop && charsSinceCheck >= 32) {
+            // Update progress as numbers stream in; wait for stream completion so usage is captured.
+            // Only hard-stop if the model runs wildly past 2x expected_count.
+            if (charsSinceCheck >= 32) {
               charsSinceCheck = 0;
               const nums = parseNumbers(rawText);
-              onChunk?.(nums.length);
-              if (nums.length >= challenge.expected_count) {
+              onChunk?.(Math.min(nums.length, challenge.expected_count));
+              if (nums.length >= challenge.expected_count * 2) {
                 truncated = true;
                 return false;
               }
@@ -399,6 +400,7 @@ export async function runL2Fingerprint({
 
   return {
     status: match.status, // "ok" | "mismatch" | "inconclusive" | "error"
+    protocol: activeProtocol,
     matchedDeclared: match.matchedDeclared,
     summary: match.summary,
     decision: analysis.decision,

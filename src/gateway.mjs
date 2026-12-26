@@ -14,7 +14,7 @@ export function isStandardGptModel(modelId) {
 export function buildGatewayHeaders({ apiKey = "", pin = "", acceptSse = false } = {}) {
   const headers = {
     "Content-Type": "application/json",
-    "User-Agent": "magpie-gpt-probe/0.1.1",
+    "User-Agent": "magpie-gpt-probe/0.2.0",
   };
   if (acceptSse) headers["Accept"] = "text/event-stream";
   if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
