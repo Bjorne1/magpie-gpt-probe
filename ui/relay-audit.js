@@ -409,16 +409,20 @@
     }
   }
 
-  function syncRunComparisonDefaults(effectiveRun) {
-    const runId = effectiveRun?.id || null;
+  function syncRunComparisonDefaults(run) {
+    const runId = run?.id || null;
     if (runId !== state.lastRunId) {
       state.lastRunId = runId;
       state.excludedDeductions = new Set();
       state.mergedPeerPins = new Set();
-      const items = effectiveRun?.items || [];
+      const items = run?.items || [];
       const official = items.find((i) => i.official);
       state.baselinePin = official ? official.pin : null;
-    } else if (state.baselinePin && !(effectiveRun?.items || []).some((i) => i.pin === state.baselinePin)) {
+    }
+  }
+
+  function validateBaselinePin(effectiveRun) {
+    if (state.baselinePin && !(effectiveRun?.items || []).some((i) => i.pin === state.baselinePin)) {
       const official = (effectiveRun?.items || []).find((i) => i.official);
       state.baselinePin = official ? official.pin : null;
     }
@@ -545,7 +549,7 @@
         (it) =>
           `<option value="${esc(it.pin)}" ${baselineItem?.pin === it.pin ? "selected" : ""}>${esc(
             it.provider
-          )} / ${esc(it.label)}${it.official ? " (官方)" : ""}</option>`
+          )} / ${esc(it.label)}${it.official ? " (官方)" : ""}${it._historyMeta ? " [历史]" : ""}</option>`
       ),
     ].join("");
 
@@ -931,6 +935,7 @@
     }
 
     const effectiveRun = getEffectiveRun(run);
+    validateBaselinePin(effectiveRun);
     const doneCount = run.items.filter((i) => i.status === "done" || i.status === "error" || i.status === "cancelled").length;
     const extraCount = (effectiveRun.items?.length || 0) - (run.items?.length || 0);
     if (el.runMeta) {
