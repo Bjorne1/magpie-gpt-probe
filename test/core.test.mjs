@@ -704,3 +704,176 @@ describe("Storage split index/details, pagination, and legacy migration", () => 
     expect(full.items[0].l3.html).toBe("<html><svg/></html>");
   });
 });
+
+
+describe("Relay Audit (20-probe deep gateway forensics)", async () => {
+  const {
+    MAX_AUDIT_ACCOUNTS,
+    buildAuditMarkdown,
+    createRelayAuditRunner,
+    estimateRelayAuditCost,
+    getRelayAuditMetadata,
+  } = await import("../src/relay-audit.mjs");
+  const { countTextTokens } = await import("../src/relay/tokenizer.mjs");
+
+  test("exposes 7 modules, 3 presets, 20 atomic probes, and accurate token estimation", () => {
+    const meta = getRelayAuditMetadata();
+    expect(meta.maxAccounts).toBe(3);
+    expect(meta.modules.length).toBe(7);
+    expect(meta.catalog.length).toBe(20);
+    expect(Object.keys(meta.presets)).toEqual(["fast", "standard", "full"]);
+
+    const std = estimateRelayAuditCost(meta.presets.standard.modules, {
+      model: "gpt-6.3-astra",
+      includeAudio: true,
+    });
+    const full = estimateRelayAuditCost(meta.presets.full.modules, {
+      model: "gpt-6.3-astra",
+      includeAudio: true,
+    });
+    expect(std.tokensHi).toBeLessThan(8000);
+    expect(full.tokensLo).toBeGreaterThan(18000);
+    expect(countTextTokens("Hello GPT-6.3 Astra", "gpt-6.3-astra")).toBeGreaterThan(0);
+  });
+
+  test("enforces max 3 accounts limit and runs accounts serially with X-Magpie-Account header", async () => {
+    const storage = createStorage(makeTempDir());
+    const observedCalls = [];
+
+    const runner = createRelayAuditRunner({
+      gatewayUrl: "http://127.0.0.1:3425",
+      storage,
+      inspectFn: async (opts) => {
+        observedCalls.push({
+          model: opts.model,
+          pinHeader: opts.extraHeaders?.["X-Magpie-Account"],
+          magpieGatewayMode: opts.magpieGatewayMode,
+          modules: opts.selectedProbes,
+        });
+        opts.emitEvent("session_start", {
+          totalAtomicProbes: 1,
+          probesPlan: [{ index: 0, key: "connectivity", label: "网关连通性", category: "streaming_wire" }],
+        });
+        opts.emitEvent("atomic_done", {
+          key: "connectivity",
+          label: "网关连通性",
+          status: "pass",
+          detail: "HTTP 200",
+          latencyMs: 42,
+        });
+        return {
+          model: opts.model,
+          startedAtIso: new Date().toISOString(),
+          finishedAtIso: new Date().toISOString(),
+          durationMs: 120,
+          capturedHeaders: { "content-type": "text/event-stream" },
+          atomicProbes: [
+            { index: 0, key: "connectivity", label: "网关连通性", category: "streaming_wire", status: "pass", detail: "HTTP 200", latencyMs: 42 },
+          ],
+          results: {
+            stream_ttft: {
+              status: "pass",
+              forcedNonStreamFallback: false,
+              responseModel: "gpt-6.3-astra",
+              dynamics: {
+                rawFirstFrameMs: 80,
+                firstContentMs: 95,
+                realTtftMs: 95,
+                totalMs: 320,
+                effectiveTps: 68,
+                preContentEmptyFrames: 0,
+                ttftPaddingGapMs: 15,
+                isFakeTtftPadding: false,
+                isBufferedPseudoStream: false,
+              },
+            },
+          },
+          ledger: {
+            totalRequests: 1,
+            requestsWithUsage: 1,
+            totalPromptTokensReported: 40,
+            totalCompletionTokensReported: 60,
+            totalCachedTokensReported: 0,
+            totalCacheWriteTokensReported: 0,
+            estimatedOfficialUsd: 0.0027,
+            honestBaselineUsd: 0.0027,
+            auditedReportedUsd: 0.0027,
+            overallTokenRatio: 1.0,
+            pricingLabel: "GPT-6.3 Astra",
+            auditEntries: [],
+          },
+          modelCheck: { status: "pass", matched: true, downgraded: false, samples: [] },
+        };
+      },
+    });
+
+    // Exceeding max accounts must throw
+    expect(() =>
+      runner.startAudit({
+        accounts: [
+          { pin: "a/1", provider: "a", label: "1" },
+          { pin: "a/2", provider: "a", label: "2" },
+          { pin: "a/3", provider: "a", label: "3" },
+          { pin: "a/4", provider: "a", label: "4" },
+        ],
+        model: "gpt-6.3-astra",
+      })
+    ).toThrow(`最多选择 ${MAX_AUDIT_ACCOUNTS} 个账号`);
+
+    const done = new Promise((resolve) => {
+      const run = runner.startAudit({
+        accounts: [{ pin: "jws/k1", provider: "jws", label: "k1" }],
+        model: "gpt-6.3-astra",
+        preset: "fast",
+      });
+      runner.subscribe(run.id, (ev, data) => {
+        if (ev === "run_done") resolve(data);
+      });
+    });
+
+    const finalRun = await done;
+    expect(finalRun.status).toBe("done");
+    expect(observedCalls.length).toBe(1);
+    expect(observedCalls[0].model).toBe("jws/gpt-6.3-astra");
+    expect(observedCalls[0].pinHeader).toBe("jws/k1");
+    expect(observedCalls[0].magpieGatewayMode).toBe(true);
+    expect(finalRun.items[0].score).toBeGreaterThanOrEqual(95);
+    expect(finalRun.items[0].grade).toBe("S");
+
+    const md = buildAuditMarkdown(finalRun);
+    expect(md).toContain("深度网关审计报告");
+    expect(md).toContain("jws / k1");
+    expect(md).toContain("100 / 100");
+
+    // Stored in independent audit history
+    const hist = storage.listAuditHistory();
+    expect(hist.length).toBe(1);
+    expect(hist[0].id).toBe(finalRun.id);
+    expect(storage.getAuditRunById(finalRun.id)?.items?.[0]?.report?.score).toBe(finalRun.items[0].score);
+    expect(storage.deleteAuditRun(finalRun.id)).toBe(true);
+    expect(storage.listAuditHistory().length).toBe(0);
+  });
+
+  test("server exposes relay-audit asset, bootstrap metadata, and endpoints", async () => {
+    const srv = await startProbeServer({
+      port: 0,
+      gatewayUrl: "http://127.0.0.1:1",
+      dataDir: makeTempDir(),
+    });
+    try {
+      const jsRes = await fetch(`${srv.url}/relay-audit.js`);
+      expect(jsRes.status).toBe(200);
+      expect(await jsRes.text()).toContain("RelayAuditUI");
+
+      const metaRes = await fetch(`${srv.url}/api/relay-audit/meta`).then((r) => r.json());
+      expect(metaRes.catalog.length).toBe(20);
+      expect(metaRes.modules.length).toBe(7);
+
+      const bootRes = await fetch(`${srv.url}/api/bootstrap`).then((r) => r.json());
+      expect(bootRes.relayAudit.meta.maxAccounts).toBe(3);
+      expect(Array.isArray(bootRes.relayAudit.history)).toBe(true);
+    } finally {
+      srv.close();
+    }
+  });
+});

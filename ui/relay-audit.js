@@ -1,0 +1,810 @@
+(() => {
+  const MAX_ACCOUNTS = 3;
+
+  const state = {
+    meta: null,
+    accounts: [],
+    selectedPins: new Set(),
+    filterOn: true,
+    filterMatchModel: true,
+    filterGpt: true,
+    search: "",
+    preset: "standard",
+    selectedModules: new Set([
+      "stream_ttft",
+      "injection_canary",
+      "billing_audit",
+      "capabilities",
+      "model_authenticity",
+      "pool_consistency",
+    ]),
+    includeAudio: true,
+    currentRun: null,
+    history: [],
+    eventSource: null,
+    activeSubTab: "report",
+    api: null,
+    showError: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+  let el = {};
+
+  function esc(s) {
+    return String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function formatMs(ms) {
+    if (ms === null || ms === undefined || Number.isNaN(Number(ms))) return "—";
+    const n = Number(ms);
+    if (n <= 0) return "—";
+    return n < 1000 ? `${Math.round(n)}ms` : `${(n / 1000).toFixed(1)}s`;
+  }
+
+  function formatShortTime(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function gradeBadgeClass(grade) {
+    if (grade === "S" || grade === "A") return "grade-good";
+    if (grade === "B") return "grade-mid";
+    if (grade === "C") return "grade-warn";
+    return "grade-bad";
+  }
+
+  function probeStatusBadge(status) {
+    if (status === "pass") return '<span class="badge b-ok">通过</span>';
+    if (status === "fail") return '<span class="badge b-bad">失败</span>';
+    if (status === "warn") return '<span class="badge b-warn">警告</span>';
+    if (status === "running") return '<span class="badge b-warn">检测中…</span>';
+    if (status === "skipped") return '<span class="badge b-skip">跳过</span>';
+    return '<span class="badge b-skip">待测</span>';
+  }
+
+  function accountHasTargetModel(account, targetModel) {
+    const target = String(targetModel || "").trim().toLowerCase();
+    if (!target) return true;
+    const bare = target.replace(/^[^/]+\//, "");
+    return (account.models || []).some((m) => {
+      const lm = String(m).toLowerCase();
+      return lm === target || lm === bare;
+    });
+  }
+
+  function getVisibleAccounts() {
+    const q = state.search.trim().toLowerCase();
+    const targetModel = el.modelInput?.value.trim() || "";
+    return state.accounts.filter((a) => {
+      if (state.filterOn && !a.on) return false;
+      if (state.filterGpt && !a.gptRelated) return false;
+      if (state.filterMatchModel && !accountHasTargetModel(a, targetModel)) return false;
+      if (q) {
+        const hay = `${a.provider} ${a.providerName} ${a.label} ${a.pin} ${(a.models || []).join(" ")}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function updateEstimateAndButtons() {
+    const mods = state.meta?.modules || [];
+    let reqs = 0;
+    let lo = 0;
+    let hi = 0;
+    for (const m of mods) {
+      if (!state.selectedModules.has(m.id)) continue;
+      reqs += m.estRequests || 0;
+      lo += m.estTokensLo || 0;
+      hi += m.estTokensHi || 0;
+    }
+    const model = el.modelInput?.value.trim().toLowerCase() || "";
+    const isAstra63 = model.includes("gpt-6.3-astra");
+    if (state.includeAudio && isAstra63 && state.selectedModules.has("capabilities")) {
+      reqs += 1;
+      lo += 120;
+      hi += 320;
+    }
+
+    if (el.estMeta) {
+      el.estMeta.textContent =
+        state.selectedModules.size === 0
+          ? "请至少勾选 1 个审计模块"
+          : `约 ${reqs} 次请求 · 预估 ~${lo.toLocaleString()}–${hi.toLocaleString()} tok / 账号`;
+    }
+
+    const n = state.selectedPins.size;
+    if (el.selCount) {
+      el.selCount.textContent = `已选 ${n} / 上限 ${MAX_ACCOUNTS}`;
+    }
+
+    const running = state.currentRun?.status === "running";
+    if (el.runBtn) {
+      el.runBtn.textContent = running ? "深度审计进行中…" : `▶ 开始深度审计 (${n} 账号)`;
+      el.runBtn.disabled = running || n === 0 || state.selectedModules.size === 0;
+    }
+    if (el.cancelBtn) {
+      el.cancelBtn.classList.toggle("hidden", !running);
+    }
+  }
+
+  function renderAccounts() {
+    if (!el.accountList) return;
+    const targetModel = el.modelInput?.value.trim() || "";
+    if (el.filterMatchModelBtn) {
+      el.filterMatchModelBtn.textContent = targetModel ? `仅含 ${targetModel}` : "仅含目标模型";
+    }
+    const visible = getVisibleAccounts();
+    updateEstimateAndButtons();
+
+    if (visible.length === 0) {
+      el.accountList.innerHTML = `<div class="empty-state">当前筛选条件下没有匹配账号，可调整筛选或目标模型。</div>`;
+      return;
+    }
+
+    const groups = new Map();
+    for (const a of visible) {
+      if (!groups.has(a.provider)) groups.set(a.provider, []);
+      groups.get(a.provider).push(a);
+    }
+    const sortedGroups = [...groups.entries()].sort(([, listA], [, listB]) => {
+      const offA = listA.some((x) => x.official) ? 0 : 1;
+      const offB = listB.some((x) => x.official) ? 0 : 1;
+      if (offA !== offB) return offA - offB;
+      return listA[0].provider.localeCompare(listB[0].provider);
+    });
+
+    const parts = [];
+    for (const [provider, list] of sortedGroups) {
+      const isOff = list.some((x) => x.official);
+      parts.push(
+        `<div class="provider-group-label"><span>${esc(provider)} · ${isOff ? "官方订阅" : "第三方/Key"}</span><span>${list.length} 账号</span></div>`
+      );
+      for (const a of list) {
+        const checked = state.selectedPins.has(a.pin);
+        const disabled = !checked && state.selectedPins.size >= MAX_ACCOUNTS;
+        parts.push(`
+          <label class="acct-row ${checked ? "selected" : ""} ${a.on ? "" : "disabled-acct"} ${disabled ? "audit-limit-dim" : ""}">
+            <input type="checkbox" data-audit-pin="${esc(a.pin)}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}>
+            <div class="acct-info">
+              <div class="acct-name">
+                <span>${esc(a.provider)} / ${esc(a.label)}</span>
+                <span class="badge ${a.official ? "b-official" : "b-third"}">${a.official ? "官方" : "第三方"}</span>
+                ${a.on ? "" : '<span class="badge b-skip">未启用</span>'}
+              </div>
+              <div class="acct-sub mono">${esc(a.pin)}</div>
+            </div>
+          </label>
+        `);
+      }
+    }
+    el.accountList.innerHTML = parts.join("");
+  }
+
+  function renderModules() {
+    if (!el.modulesGrid) return;
+    const mods = state.meta?.modules || [];
+    el.modulesGrid.innerHTML = mods
+      .map((m) => {
+        const checked = state.selectedModules.has(m.id);
+        return `
+          <label class="audit-mod-card ${checked ? "checked" : ""} ${m.highCost ? "high-cost" : ""}">
+            <input type="checkbox" data-audit-mod="${esc(m.id)}" ${checked ? "checked" : ""}>
+            <div class="audit-mod-body">
+              <div class="audit-mod-top">
+                <span class="audit-mod-title">${esc(m.label)}</span>
+                <span class="pill-subtle ${m.highCost ? "pill-cost-warn" : ""}">~${m.estTokensLo.toLocaleString()}–${m.estTokensHi.toLocaleString()} tok</span>
+              </div>
+              <div class="audit-mod-desc">${esc(m.desc)}</div>
+            </div>
+          </label>
+        `;
+      })
+      .join("");
+    updateEstimateAndButtons();
+  }
+
+  function applyPreset(presetId) {
+    const preset = state.meta?.presets?.[presetId];
+    if (!preset) return;
+    state.preset = presetId;
+    state.selectedModules = new Set(preset.modules || []);
+    state.includeAudio = preset.includeAudio !== false;
+    if (el.includeAudioChk) el.includeAudioChk.checked = state.includeAudio;
+    document.querySelectorAll("[data-audit-preset]").forEach((btn) => {
+      btn.classList.toggle("active-preset", btn.dataset.auditPreset === presetId);
+    });
+    renderModules();
+  }
+
+  function switchSubTab(name) {
+    state.activeSubTab = name;
+    document.querySelectorAll("[data-audit-subtab]").forEach((t) => {
+      t.classList.toggle("active", t.dataset.auditSubtab === name);
+    });
+    el.reportPanel?.classList.toggle("active", name === "report");
+    el.historyPanel?.classList.toggle("active", name === "history");
+    el.clearHistoryBtn?.classList.toggle("hidden", name !== "history" || state.history.length === 0);
+  }
+
+  function downloadFile(content, filename, mime = "text/plain;charset=utf-8") {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function renderAuditItemCard(item, run) {
+    const r = item.report;
+    const isRunning = item.status === "running" || item.status === "queued";
+
+    if (!r) {
+      const probes = item.liveProbes || [];
+      const pct = item.totalProbes > 0 ? Math.round((item.completedProbes / item.totalProbes) * 100) : 0;
+      const liveRows = probes.length
+        ? `<div class="audit-probe-table-wrap"><table class="audit-probe-table">
+            <thead><tr><th>#</th><th>探针</th><th>状态</th><th>耗时</th><th>实时详情</th></tr></thead>
+            <tbody>${probes
+              .map(
+                (p) => `<tr>
+                  <td class="mono">#${String((p.index ?? 0) + 1).padStart(2, "0")}</td>
+                  <td>${esc(p.label || p.key)}</td>
+                  <td>${probeStatusBadge(p.status)}</td>
+                  <td class="mono">${formatMs(p.latencyMs)}</td>
+                  <td class="audit-probe-detail">${esc(p.detail || "")}</td>
+                </tr>`
+              )
+              .join("")}</tbody>
+          </table></div>`
+        : "";
+      return `
+        <div class="audit-card" data-audit-card-pin="${esc(item.pin)}">
+          <div class="audit-card-head">
+            <div class="res-id">
+              <span class="badge ${item.status === "error" ? "b-bad" : isRunning ? "b-warn" : "b-skip"}">${
+                item.status === "error"
+                  ? "失败"
+                  : item.status === "running"
+                  ? `审计中 ${item.completedProbes}/${item.totalProbes || "?"}`
+                  : item.status === "cancelled"
+                  ? "已取消"
+                  : "排队中"
+              }</span>
+              <span>${esc(item.provider)} / ${esc(item.label)}</span>
+              <span class="badge ${item.official ? "b-official" : "b-third"}">${item.official ? "官方" : "第三方"}</span>
+              <span class="mono" style="color:var(--muted-fg)">${esc(run.config?.model || "")}</span>
+            </div>
+            <div class="res-metrics">
+              <span>${esc(item.progressText || "")}</span>
+              ${item.elapsedMs ? `<span>耗时 ${formatMs(item.elapsedMs)}</span>` : ""}
+            </div>
+          </div>
+          ${
+            isRunning && item.totalProbes > 0
+              ? `<div class="audit-progress-bar"><div class="audit-progress-fill" style="width:${pct}%"></div></div>`
+              : ""
+          }
+          ${item.error ? `<div class="stage-detail err-text">${esc(item.error)}</div>` : ""}
+          ${liveRows}
+        </div>
+      `;
+    }
+
+    const vd = r.verdictDetail || {};
+    const ledger = r.ledger || {};
+    const stDyn = r.highlightsDetail?.stream?.dynamics;
+    const cacheInfo = r.highlightsDetail?.cache;
+
+    const categoryPills = (r.categories || [])
+      .map((c) => {
+        const cls = c.status === "pass" ? "b-ok" : c.status === "fail" ? "b-bad" : "b-warn";
+        return `<div class="audit-cat-pill"><span class="badge ${cls}">${c.passedCount}/${c.totalCount}</span><span>${esc(c.label)}</span></div>`;
+      })
+      .join("");
+
+    const flagsHtml = (r.riskFlags || []).length
+      ? `<div class="audit-tag-row">${r.riskFlags
+          .map(
+            (f) =>
+              `<span class="badge ${f.level === "danger" ? "b-bad" : "b-warn"}">${esc(f.tag)}</span>`
+          )
+          .join("")}</div>`
+      : "";
+
+    const highlightsHtml = (r.highlights || []).length
+      ? `<div class="audit-tag-row">${r.highlights
+          .map((h) => `<span class="badge b-ok">${esc(h)}</span>`)
+          .join("")}</div>`
+      : "";
+
+    const deductionsHtml = (r.deductions || []).length
+      ? `<div class="audit-deductions">
+          <div class="audit-subhead">扣分明细 (${r.deductions.length})</div>
+          <ul>${r.deductions
+            .map(
+              (d) =>
+                `<li><span class="badge b-bad mono">${d.points} 分</span> <strong>${esc(d.category)}</strong>：${esc(d.reason)}</li>`
+            )
+            .join("")}</ul>
+        </div>`
+      : `<div class="audit-clean-note">零扣分项，已测探针全部符合预期。</div>`;
+
+    const probeRows = (r.atomicProbes || [])
+      .map(
+        (p) => `
+        <tr>
+          <td class="mono">#${String((p.index ?? 0) + 1).padStart(2, "0")}</td>
+          <td>${esc(p.label || p.key)}</td>
+          <td>${probeStatusBadge(p.status)}</td>
+          <td class="mono">${formatMs(p.latencyMs)}</td>
+          <td class="audit-probe-detail">${esc(p.detail || "")}</td>
+        </tr>
+      `
+      )
+      .join("");
+
+    return `
+      <div class="audit-card" data-audit-card-pin="${esc(item.pin)}">
+        <div class="audit-hero">
+          <div class="audit-score-box ${gradeBadgeClass(r.grade)}">
+            <div class="audit-grade">${esc(r.grade)}</div>
+            <div class="audit-score mono">${r.score}<span>/100</span></div>
+          </div>
+          <div class="audit-hero-main">
+            <div class="res-id">
+              <strong>${esc(item.provider)} / ${esc(item.label)}</strong>
+              <span class="badge ${item.official ? "b-official" : "b-third"}">${item.official ? "官方" : "第三方"}</span>
+              <span class="mono" style="color:var(--muted-fg)">${esc(run.config?.model || "")}</span>
+              <span class="badge ${r.grade === "S" || r.grade === "A" ? "b-ok" : r.grade === "B" ? "b-info" : "b-bad"}">${esc(vd.authenticityLabel || "已评估")}</span>
+              ${vd.channelLabel ? `<span class="pill-subtle">${esc(vd.channelLabel)}</span>` : ""}
+            </div>
+            <div class="audit-grade-label">${esc(r.gradeLabel || "")}</div>
+            ${vd.description ? `<div class="audit-desc">${esc(vd.description)}</div>` : ""}
+            ${flagsHtml}
+            ${highlightsHtml}
+          </div>
+        </div>
+
+        <div class="audit-kpi-grid">
+          <div class="audit-kpi">
+            <span class="kv-label">首段正文 (TTFT)</span>
+            <span class="kv-val mono">${stDyn ? formatMs(stDyn.firstContentMs ?? stDyn.realTtftMs) : "—"}</span>
+          </div>
+          <div class="audit-kpi">
+            <span class="kv-label">生成速率</span>
+            <span class="kv-val mono">${stDyn?.effectiveTps ? `${stDyn.effectiveTps} tok/s` : "—"}</span>
+          </div>
+          <div class="audit-kpi">
+            <span class="kv-label">分词成本比</span>
+            <span class="kv-val mono">${ledger.overallTokenRatio != null ? `${ledger.overallTokenRatio}x` : "—"}</span>
+          </div>
+          <div class="audit-kpi">
+            <span class="kv-label">长前缀缓存命中</span>
+            <span class="kv-val mono">${cacheInfo?.effectiveCacheHitPct != null ? `${cacheInfo.effectiveCacheHitPct}%` : "未测"}</span>
+          </div>
+          <div class="audit-kpi">
+            <span class="kv-label">总请求 / 耗时</span>
+            <span class="kv-val mono">${ledger.totalRequests || 0} 次 · ${formatMs(item.elapsedMs)}</span>
+          </div>
+          <div class="audit-kpi">
+            <span class="kv-label">申报总 Token</span>
+            <span class="kv-val mono">${((ledger.totalPromptTokensReported || 0) + (ledger.totalCompletionTokensReported || 0)).toLocaleString()}</span>
+          </div>
+        </div>
+
+        <div class="audit-cat-grid">${categoryPills}</div>
+
+        ${deductionsHtml}
+
+        <details class="audit-details" open>
+          <summary>原子探针逐项明细 (${(r.atomicProbes || []).length} 项)</summary>
+          <div class="audit-probe-table-wrap">
+            <table class="audit-probe-table">
+              <thead>
+                <tr><th>#</th><th>探针项目</th><th>结果</th><th>耗时</th><th>实测详情</th></tr>
+              </thead>
+              <tbody>${probeRows}</tbody>
+            </table>
+          </div>
+        </details>
+      </div>
+    `;
+  }
+
+  function renderReport(run) {
+    if (!el.reportContainer) return;
+    const hasRun = Boolean(run && run.items?.length);
+    el.exportMdBtn?.classList.toggle("hidden", !hasRun || run.status === "running");
+    el.exportJsonBtn?.classList.toggle("hidden", !hasRun || run.status === "running");
+
+    if (!hasRun) {
+      el.reportContainer.innerHTML = `<div class="empty-state">选择左侧 1–3 个重点账号与审计档位后，点击「开始深度审计」发起 20 项中转站取证。</div>`;
+      if (el.runMeta) el.runMeta.textContent = "尚未运行深度审计";
+      return;
+    }
+
+    const doneCount = run.items.filter((i) => i.status === "done" || i.status === "error" || i.status === "cancelled").length;
+    if (el.runMeta) {
+      el.runMeta.textContent =
+        run.status === "running"
+          ? `审计中 (${doneCount}/${run.items.length}) · 模型 ${run.config?.model}`
+          : `已完成 · 模型 ${run.config?.model} · ${new Date(run.createdAt).toLocaleTimeString()}`;
+    }
+
+    el.reportContainer.innerHTML = `<div class="audit-cards">${run.items
+      .map((item) => renderAuditItemCard(item, run))
+      .join("")}</div>`;
+  }
+
+  function renderHistory() {
+    if (!el.historyContainer) return;
+    if (!state.history.length) {
+      el.historyContainer.innerHTML = `<div class="empty-state">暂无深度网关审计历史记录。</div>`;
+      el.clearHistoryBtn?.classList.add("hidden");
+      return;
+    }
+    el.clearHistoryBtn?.classList.toggle("hidden", state.activeSubTab !== "history");
+
+    const rows = state.history
+      .map((h) => {
+        const itemsSummary = (h.items || [])
+          .map((it) => {
+            const g = it.grade ? `${it.score}分(${it.grade})` : it.error ? "失败" : it.status;
+            return `${it.provider}/${it.label}: ${g}`;
+          })
+          .join(" · ");
+        return `
+          <tr data-audit-history-id="${esc(h.id)}">
+            <td class="mono">${esc(formatShortTime(h.createdAt))}</td>
+            <td class="mono">${esc(h.config?.model || "")}</td>
+            <td><span class="pill-subtle">${esc(h.config?.preset || "custom")}</span></td>
+            <td>${esc(itemsSummary)}</td>
+            <td>
+              <button class="btn btn-xs btn-ghost-danger" type="button" data-delete-audit="${esc(h.id)}">删除</button>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    el.historyContainer.innerHTML = `
+      <div class="hist-table-wrap">
+        <table class="hist-table">
+          <thead>
+            <tr><th>时间</th><th>模型</th><th>档位</th><th>账号与评分</th><th>操作</th></tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function closeStream() {
+    if (state.eventSource) {
+      state.eventSource.close();
+      state.eventSource = null;
+    }
+  }
+
+  async function refreshHistory() {
+    const res = await state.api("/relay-audit/history").catch(() => null);
+    if (res?.items) {
+      state.history = res.items;
+      renderHistory();
+    }
+  }
+
+  function subscribeRun(runId) {
+    closeStream();
+    const es = new EventSource(`./api/relay-audit/${encodeURIComponent(runId)}/events`);
+    state.eventSource = es;
+
+    es.addEventListener("snapshot", (ev) => {
+      try {
+        state.currentRun = JSON.parse(ev.data);
+        renderReport(state.currentRun);
+        updateEstimateAndButtons();
+      } catch {}
+    });
+
+    es.addEventListener("item_update", (ev) => {
+      try {
+        const updated = JSON.parse(ev.data);
+        if (!state.currentRun) return;
+        const idx = state.currentRun.items.findIndex((i) => i.pin === updated.pin);
+        if (idx >= 0) state.currentRun.items[idx] = updated;
+        renderReport(state.currentRun);
+      } catch {}
+    });
+
+    es.addEventListener("item_progress", (ev) => {
+      try {
+        const p = JSON.parse(ev.data);
+        if (!state.currentRun) return;
+        const item = state.currentRun.items.find((i) => i.pin === p.pin);
+        if (!item) return;
+        item.progressText = p.message || item.progressText;
+        item.completedProbes = p.completedProbes ?? item.completedProbes;
+        item.totalProbes = p.totalProbes ?? item.totalProbes;
+        const probe = (item.liveProbes || []).find((x) => x.key === p.key);
+        if (probe) {
+          probe.status = p.status || probe.status;
+          if (p.detail !== undefined) probe.detail = p.detail;
+          if (p.latencyMs !== undefined) probe.latencyMs = p.latencyMs;
+        }
+        renderReport(state.currentRun);
+      } catch {}
+    });
+
+    es.addEventListener("run_done", (ev) => {
+      try {
+        state.currentRun = JSON.parse(ev.data);
+      } catch {}
+      closeStream();
+      renderReport(state.currentRun);
+      updateEstimateAndButtons();
+      refreshHistory();
+    });
+
+    es.onerror = () => {
+      closeStream();
+      updateEstimateAndButtons();
+    };
+  }
+
+  async function startAudit() {
+    state.showError?.("");
+    const chosen = state.accounts.filter((a) => state.selectedPins.has(a.pin));
+    if (chosen.length === 0) {
+      state.showError?.("请先在左侧选择至少 1 个服务商账号");
+      return;
+    }
+    if (chosen.length > MAX_ACCOUNTS) {
+      state.showError?.(`深度审计单次最多选择 ${MAX_ACCOUNTS} 个账号`);
+      return;
+    }
+    const model = el.modelInput?.value.trim() || "";
+    if (!model) {
+      state.showError?.("请填写目标模型名");
+      return;
+    }
+
+    try {
+      const res = await state.api("/relay-audit", {
+        method: "POST",
+        body: JSON.stringify({
+          accounts: chosen,
+          model,
+          preset: state.preset,
+          modules: [...state.selectedModules],
+          includeAudio: state.includeAudio,
+          reasoningEffort: el.effortSelect?.value || "",
+        }),
+      });
+      state.currentRun = res.run;
+      switchSubTab("report");
+      renderReport(state.currentRun);
+      updateEstimateAndButtons();
+      subscribeRun(res.runId);
+    } catch (err) {
+      state.showError?.(`启动深度审计失败: ${err.message}`);
+    }
+  }
+
+  function bindEvents() {
+    el.searchInput?.addEventListener("input", () => {
+      state.search = el.searchInput.value;
+      renderAccounts();
+    });
+
+    el.filterOnBtn?.addEventListener("click", () => {
+      state.filterOn = !state.filterOn;
+      el.filterOnBtn.classList.toggle("on", state.filterOn);
+      renderAccounts();
+    });
+
+    el.filterMatchModelBtn?.addEventListener("click", () => {
+      state.filterMatchModel = !state.filterMatchModel;
+      el.filterMatchModelBtn.classList.toggle("on", state.filterMatchModel);
+      renderAccounts();
+    });
+
+    el.filterGptBtn?.addEventListener("click", () => {
+      state.filterGpt = !state.filterGpt;
+      el.filterGptBtn.classList.toggle("on", state.filterGpt);
+      renderAccounts();
+    });
+
+    el.clearSelBtn?.addEventListener("click", () => {
+      state.selectedPins.clear();
+      renderAccounts();
+    });
+
+    el.accountList?.addEventListener("change", (ev) => {
+      const cb = ev.target.closest("input[data-audit-pin]");
+      if (!cb) return;
+      const pin = cb.dataset.auditPin;
+      if (cb.checked) {
+        if (state.selectedPins.size >= MAX_ACCOUNTS) {
+          cb.checked = false;
+          return;
+        }
+        state.selectedPins.add(pin);
+      } else {
+        state.selectedPins.delete(pin);
+      }
+      renderAccounts();
+    });
+
+    el.modelInput?.addEventListener("input", () => {
+      renderAccounts();
+      updateEstimateAndButtons();
+    });
+
+    el.includeAudioChk?.addEventListener("change", () => {
+      state.includeAudio = el.includeAudioChk.checked;
+      updateEstimateAndButtons();
+    });
+
+    document.querySelectorAll("[data-audit-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => applyPreset(btn.dataset.auditPreset));
+    });
+
+    el.modulesGrid?.addEventListener("change", (ev) => {
+      const cb = ev.target.closest("input[data-audit-mod]");
+      if (!cb) return;
+      const mod = cb.dataset.auditMod;
+      if (cb.checked) state.selectedModules.add(mod);
+      else state.selectedModules.delete(mod);
+      state.preset = "custom";
+      document.querySelectorAll("[data-audit-preset]").forEach((btn) => {
+        btn.classList.remove("active-preset");
+      });
+      renderModules();
+    });
+
+    el.runBtn?.addEventListener("click", startAudit);
+
+    el.cancelBtn?.addEventListener("click", async () => {
+      if (!state.currentRun?.id) return;
+      await state.api(`/relay-audit/${encodeURIComponent(state.currentRun.id)}/cancel`, {
+        method: "POST",
+      }).catch(() => {});
+    });
+
+    document.querySelectorAll("[data-audit-subtab]").forEach((btn) => {
+      btn.addEventListener("click", () => switchSubTab(btn.dataset.auditSubtab));
+    });
+
+    el.exportMdBtn?.addEventListener("click", async () => {
+      if (!state.currentRun?.id) return;
+      try {
+        const res = await state.api(
+          `/relay-audit/${encodeURIComponent(state.currentRun.id)}/markdown`
+        );
+        downloadFile(res.markdown, res.filename || "relay-audit.md", "text/markdown;charset=utf-8");
+      } catch (err) {
+        state.showError?.(`导出 Markdown 失败: ${err.message}`);
+      }
+    });
+
+    el.exportJsonBtn?.addEventListener("click", () => {
+      if (!state.currentRun) return;
+      const name = `${state.currentRun.id || "relay-audit"}.json`;
+      downloadFile(JSON.stringify(state.currentRun, null, 2), name, "application/json;charset=utf-8");
+    });
+
+    el.historyContainer?.addEventListener("click", async (ev) => {
+      const delBtn = ev.target.closest("[data-delete-audit]");
+      if (delBtn) {
+        ev.stopPropagation();
+        const id = delBtn.dataset.deleteAudit;
+        if (!id || !window.confirm("确定删除这条深度审计记录吗？")) return;
+        await state.api(`/relay-audit/history/${encodeURIComponent(id)}`, { method: "DELETE" }).catch(
+          (err) => state.showError?.(`删除失败: ${err.message}`)
+        );
+        await refreshHistory();
+        return;
+      }
+      const row = ev.target.closest("tr[data-audit-history-id]");
+      if (!row) return;
+      const id = row.dataset.auditHistoryId;
+      try {
+        const detail = await state.api(`/relay-audit/${encodeURIComponent(id)}`);
+        if (detail?.run) {
+          state.currentRun = detail.run;
+          renderReport(state.currentRun);
+          switchSubTab("report");
+        }
+      } catch (err) {
+        state.showError?.(`加载审计详情失败: ${err.message}`);
+      }
+    });
+
+    el.clearHistoryBtn?.addEventListener("click", async () => {
+      if (!window.confirm(`确定清空全部 ${state.history.length} 条深度审计记录吗？`)) return;
+      await state.api("/relay-audit/history", { method: "DELETE" }).catch(() => {});
+      state.history = [];
+      renderHistory();
+    });
+  }
+
+  function init({ api, showError, accounts, defaultModel, relayAudit }) {
+    state.api = api;
+    state.showError = showError;
+    state.meta = relayAudit?.meta || null;
+    state.accounts = accounts || [];
+    state.history = relayAudit?.history || [];
+    state.currentRun = relayAudit?.latestAudit || null;
+
+    el = {
+      runBtn: $("auditRunBtn"),
+      cancelBtn: $("auditCancelBtn"),
+      selCount: $("auditSelCount"),
+      clearSelBtn: $("auditClearSelBtn"),
+      searchInput: $("auditSearchInput"),
+      filterOnBtn: $("auditFilterOnBtn"),
+      filterMatchModelBtn: $("auditFilterMatchModelBtn"),
+      filterGptBtn: $("auditFilterGptBtn"),
+      accountList: $("auditAccountList"),
+      modelInput: $("auditModelInput"),
+      effortSelect: $("auditEffortSelect"),
+      includeAudioChk: $("auditIncludeAudioChk"),
+      estMeta: $("auditEstMeta"),
+      modulesGrid: $("auditModulesGrid"),
+      runMeta: $("auditRunMeta"),
+      exportMdBtn: $("auditExportMdBtn"),
+      exportJsonBtn: $("auditExportJsonBtn"),
+      clearHistoryBtn: $("auditClearHistoryBtn"),
+      reportPanel: $("auditTabReport"),
+      historyPanel: $("auditTabHistory"),
+      reportContainer: $("auditReportContainer"),
+      historyContainer: $("auditHistoryContainer"),
+    };
+
+    if (el.modelInput && defaultModel) {
+      el.modelInput.value = defaultModel;
+    }
+
+    bindEvents();
+    applyPreset("standard");
+    renderAccounts();
+    renderReport(state.currentRun);
+    renderHistory();
+  }
+
+  function syncAccounts(accounts) {
+    state.accounts = accounts || [];
+    renderAccounts();
+  }
+
+  function prefillFromQuickProbe({ pin, model }) {
+    if (model && el.modelInput) {
+      el.modelInput.value = model;
+    }
+    if (pin) {
+      state.selectedPins.clear();
+      state.selectedPins.add(pin);
+    }
+    renderAccounts();
+    updateEstimateAndButtons();
+  }
+
+  window.RelayAuditUI = {
+    init,
+    syncAccounts,
+    prefillFromQuickProbe,
+  };
+})();

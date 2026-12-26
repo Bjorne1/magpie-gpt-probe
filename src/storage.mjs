@@ -133,6 +133,8 @@ export function createStorage(dataDir) {
   const legacyHistoryPath = join(dataDir, "history.json");
   const historyIndexPath = join(dataDir, "history-index.json");
   const runsDir = join(dataDir, "runs");
+  const auditIndexPath = join(dataDir, "relay-audit-index.json");
+  const auditsDir = join(dataDir, "relay-audits");
 
   const defaultSettings = {
     model: DEFAULT_MODEL,
@@ -147,9 +149,123 @@ export function createStorage(dataDir) {
 
   let settingsCache = null;
   let historyIndexCache = null;
+  let auditIndexCache = null;
 
   function runFilePath(runId) {
     return join(runsDir, `${runId}.json`);
+  }
+
+  function auditFilePath(runId) {
+    return join(auditsDir, `${runId}.json`);
+  }
+
+  function buildAuditIndexEntry(run) {
+    return {
+      id: run.id,
+      kind: "relay_audit",
+      createdAt: run.createdAt,
+      finishedAt: run.finishedAt || null,
+      status: run.status || "done",
+      config: {
+        model: run.config?.model || "",
+        preset: run.config?.preset || "standard",
+        modules: run.config?.modules || [],
+        includeAudio: Boolean(run.config?.includeAudio),
+      },
+      items: (run.items || []).map((it) => ({
+        pin: it.pin,
+        provider: it.provider,
+        providerName: it.providerName || it.provider,
+        label: it.label || it.pin,
+        official: Boolean(it.official),
+        status: it.status || "done",
+        score: it.score ?? null,
+        grade: it.grade ?? null,
+        authenticityLabel: it.report?.verdictDetail?.authenticityLabel || "",
+        channelLabel: it.report?.verdictDetail?.channelLabel || "",
+        totalRequests: it.report?.ledger?.totalRequests || 0,
+        totalPromptTokens: it.report?.ledger?.totalPromptTokensReported || 0,
+        totalCompletionTokens: it.report?.ledger?.totalCompletionTokensReported || 0,
+        overallTokenRatio: it.report?.ledger?.overallTokenRatio ?? null,
+        elapsedMs: Number(it.elapsedMs || 0),
+        error: it.error || null,
+      })),
+    };
+  }
+
+  function getAuditIndex() {
+    if (!auditIndexCache) {
+      const list = readJsonSafe(auditIndexPath, []);
+      auditIndexCache = Array.isArray(list) ? list : [];
+    }
+    return auditIndexCache;
+  }
+
+  function listAuditHistory({ limit = 30 } = {}) {
+    const all = getAuditIndex();
+    return all.slice(0, Math.max(1, Math.min(100, Number(limit) || 30)));
+  }
+
+  function getAuditRunById(runId) {
+    if (!isSafeRunId(runId)) return null;
+    const fp = auditFilePath(runId);
+    const full = readJsonSafe(fp, null);
+    if (full) return full;
+    return getAuditIndex().find((r) => r.id === runId) || null;
+  }
+
+  function appendAuditRun(run) {
+    if (!run || !isSafeRunId(run.id)) {
+      throw new Error("Invalid audit run id");
+    }
+    const list = getAuditIndex();
+    const summary = buildAuditIndexEntry(run);
+    ensureDir(dataDir);
+    ensureDir(auditsDir);
+    writeJsonAtomic(auditFilePath(run.id), run);
+
+    const idx = list.findIndex((r) => r.id === summary.id);
+    if (idx >= 0) list[idx] = summary;
+    else list.unshift(summary);
+    auditIndexCache = list;
+    writeJsonAtomic(auditIndexPath, list);
+  }
+
+  function deleteAuditRun(runId) {
+    if (!isSafeRunId(runId)) return false;
+    const list = getAuditIndex();
+    const idx = list.findIndex((r) => r.id === runId);
+    let removed = false;
+    if (idx >= 0) {
+      list.splice(idx, 1);
+      auditIndexCache = list;
+      ensureDir(dataDir);
+      writeJsonAtomic(auditIndexPath, list);
+      removed = true;
+    }
+    const fp = auditFilePath(runId);
+    if (existsSync(fp)) {
+      try {
+        unlinkSync(fp);
+        removed = true;
+      } catch {}
+    }
+    return removed;
+  }
+
+  function clearAuditHistory() {
+    auditIndexCache = [];
+    ensureDir(dataDir);
+    writeJsonAtomic(auditIndexPath, []);
+    if (existsSync(auditsDir)) {
+      for (const name of readdirSync(auditsDir)) {
+        if (name.endsWith(".json")) {
+          try {
+            unlinkSync(join(auditsDir, name));
+          } catch {}
+        }
+      }
+    }
   }
 
   function migrateLegacyHistoryIfNeeded() {
@@ -357,5 +473,10 @@ export function createStorage(dataDir) {
     appendRun,
     deleteRun,
     clearHistory,
+    listAuditHistory,
+    getAuditRunById,
+    appendAuditRun,
+    deleteAuditRun,
+    clearAuditHistory,
   };
 }

@@ -18,19 +18,42 @@
             <span class="pill-subtle">按需触发 · 打开零请求</span>
             <span class="pill-subtle" id="gatewayBadge">连接中…</span>
           </div>
-          <div class="brand-sub">复用 Magpie 账号（X-Magpie-Account 精准锁定）· 协议 L1 + Dubias 指纹 L2 + 视觉盲测 L3</div>
+          <div class="brand-sub">复用 Magpie 账号（X-Magpie-Account 精准锁定）· 协议 L1 + 指纹 L2 + 视觉 L3 + 20 项深度网关审计</div>
         </div>
       </div>
-      <div class="top-actions">
+      <div class="top-actions" id="quickTopActions">
         <button class="btn" type="button" data-preset="official">官方体检 (L1)</button>
         <button class="btn" type="button" data-preset="third">第三方验真 (L1+L2)</button>
         <button class="btn" type="button" data-preset="full">一键全测 (L1+L2+L3)</button>
         <button class="btn btn-danger hidden" type="button" id="cancelBtn">■ 停止检测</button>
         <button class="btn btn-primary" type="button" id="runBtn">▶ 开始检测 (0 账号)</button>
       </div>
+      <div class="top-actions hidden" id="auditTopActions">
+        <button class="btn" type="button" data-audit-preset="fast">防坑快审</button>
+        <button class="btn active-preset" type="button" data-audit-preset="standard">标准体检 (推荐)</button>
+        <button class="btn" type="button" data-audit-preset="full">满血终审 (20项)</button>
+        <button class="btn btn-danger hidden" type="button" id="auditCancelBtn">■ 停止审计</button>
+        <button class="btn btn-primary" type="button" id="auditRunBtn">▶ 开始深度审计 (0 账号)</button>
+      </div>
     </header>
 
+    <nav class="mode-switcher" aria-label="检测模式切换">
+      <button class="mode-tab active" type="button" data-mode="quick" id="modeBtnQuick">
+        <span>快速降智检测</span>
+        <span class="pill-subtle">L1 / L2 / L3 · 高频批量</span>
+      </button>
+      <button class="mode-tab" type="button" data-mode="audit" id="modeBtnAudit">
+        <span>深度网关审计</span>
+        <span class="pill-subtle">20 项权重 · 100 分评级</span>
+      </button>
+      <a class="ext-link mode-source-link" href="https://gpttest.xyz/#opensource" target="_blank" rel="noopener noreferrer" title="深度网关审计开源题库来源：gpttest.xyz (GPT Relay Inspector)">
+        题库来源 gpttest.xyz ↗
+      </a>
+    </nav>
+
     <div class="banner hidden" id="errorBanner"></div>
+
+    <div class="mode-view" id="viewQuickProbe">
 
     <section class="grid-2">
       <!-- Left: Accounts -->
@@ -238,6 +261,94 @@
         <div class="pagination hidden" id="historyPagination"></div>
       </div>
     </section>
+    </div>
+
+    <!-- Mode 2: Deep Relay Audit (20-probe weighted forensics) -->
+    <div class="mode-view hidden" id="viewRelayAudit">
+      <section class="grid-2">
+        <div class="panel">
+          <div class="panel-head">
+            <span class="panel-title">1. 选择重点账号（单次最多 3 个，串行执行）</span>
+            <div class="head-right">
+              <span class="panel-meta" id="auditSelCount">已选 0 / 上限 3</span>
+              <button class="btn btn-xs" type="button" id="auditClearSelBtn">清空</button>
+            </div>
+          </div>
+
+          <div class="filter-row">
+            <input class="input search-input" id="auditSearchInput" type="search" placeholder="筛选服务商 / 账号标签…">
+            <button class="chip-toggle on" type="button" id="auditFilterOnBtn">仅已启用</button>
+            <button class="chip-toggle on" type="button" id="auditFilterMatchModelBtn">仅含目标模型</button>
+            <button class="chip-toggle on" type="button" id="auditFilterGptBtn">仅 GPT 模型</button>
+          </div>
+
+          <div class="account-list" id="auditAccountList">
+            <div class="empty-state">正在读取 Magpie 已接入账号…</div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <span class="panel-title">2. 审计模型与 7 大检测模块</span>
+            <span class="panel-meta" id="auditEstMeta">计算预估消耗…</span>
+          </div>
+
+          <div class="form-grid">
+            <div class="field">
+              <label class="label" for="auditModelInput">目标模型 <span class="hint">可下拉 / 可手输</span></label>
+              <input class="input mono" id="auditModelInput" list="modelOptions" value="gpt-6.3-astra" autocomplete="off">
+            </div>
+            <div class="field">
+              <label class="label" for="auditEffortSelect">固定推理档位 <span class="hint">可选</span></label>
+              <select class="select" id="auditEffortSelect">
+                <option value="">默认（不指定，由网关决定）</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
+                <option value="max">max</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="audit-mod-grid" id="auditModulesGrid"></div>
+
+          <div class="bottom-opts">
+            <label class="short-circuit">
+              <span><strong>GPT-6.3 Astra 随机短音计数 (#20)</strong>（仅 Astra 生效，答错不扣分）</span>
+              <input type="checkbox" id="auditIncludeAudioChk" checked>
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="tabs">
+          <div class="tab-list">
+            <button class="tab active" type="button" data-audit-subtab="report">深度审计报告</button>
+            <button class="tab" type="button" data-audit-subtab="history">审计历史</button>
+          </div>
+          <div class="head-right">
+            <span class="panel-meta" id="auditRunMeta">尚未运行深度审计</span>
+            <button class="btn btn-xs hidden" type="button" id="auditExportMdBtn">导出 Markdown</button>
+            <button class="btn btn-xs hidden" type="button" id="auditExportJsonBtn">导出 JSON</button>
+            <button class="btn btn-xs btn-ghost-danger hidden" type="button" id="auditClearHistoryBtn">清空全部</button>
+          </div>
+        </div>
+
+        <div class="tab-panel active" id="auditTabReport">
+          <div class="empty-state" id="auditReportContainer">
+            选择左侧 1–3 个重点账号与审计档位后，点击右上角「开始深度审计」发起 20 项中转站取证。
+          </div>
+        </div>
+
+        <div class="tab-panel" id="auditTabHistory">
+          <div id="auditHistoryContainer">
+            <div class="empty-state">暂无深度网关审计历史记录。</div>
+          </div>
+        </div>
+      </section>
+    </div>
   </div>
 
   <!-- Fullscreen Modal for L3 preview / source -->
@@ -260,6 +371,7 @@
   </div>
 
   <script src="./token-analysis.js"></script>
+  <script src="./relay-audit.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

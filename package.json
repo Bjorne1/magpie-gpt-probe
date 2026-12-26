@@ -42,6 +42,7 @@
     "test": "bun test test/"
   },
   "dependencies": {
+    "js-tiktoken": "^1.0.21",
     "lmfpd-sdk": "^0.4.0"
   },
   "magpie": {

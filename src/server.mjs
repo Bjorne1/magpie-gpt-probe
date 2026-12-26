@@ -6,6 +6,11 @@ import { fileURLToPath } from "node:url";
 import { DEFAULT_L3_PROMPT, REASONING_EFFORTS } from "./config.mjs";
 import { fetchMagpieAccounts } from "./gateway.mjs";
 import { ensureDetector, getBankStatus } from "./l2-fingerprint.mjs";
+import {
+  buildAuditMarkdown,
+  createRelayAuditRunner,
+  getRelayAuditMetadata,
+} from "./relay-audit.mjs";
 import { createProbeRunner } from "./runner.mjs";
 import { createStorage } from "./storage.mjs";
 
@@ -22,6 +27,7 @@ function loadStaticAssets() {
     ["/index.html", { body: readFileSync(join(UI_DIR, "index.html")), type: "text/html; charset=utf-8" }],
     ["/style.css", { body: readFileSync(join(UI_DIR, "style.css")), type: "text/css; charset=utf-8" }],
     ["/token-analysis.js", { body: readFileSync(join(UI_DIR, "token-analysis.js")), type: "application/javascript; charset=utf-8" }],
+    ["/relay-audit.js", { body: readFileSync(join(UI_DIR, "relay-audit.js")), type: "application/javascript; charset=utf-8" }],
     ["/app.js", { body: readFileSync(join(UI_DIR, "app.js")), type: "application/javascript; charset=utf-8" }],
     ["/icon.svg", { body: readFileSync(join(PAGE_DIR, "icon.svg")), type: "image/svg+xml" }],
   ]);
@@ -106,6 +112,7 @@ export async function startProbeServer({
 }) {
   const storage = createStorage(dataDir);
   const runner = createProbeRunner({ gatewayUrl, apiKey, storage });
+  const auditRunner = createRelayAuditRunner({ gatewayUrl, apiKey, storage });
   const assets = loadStaticAssets();
   const retireSecret = randomBytes(24).toString("hex");
   const ownerFile = join(dataDir, "service-owner.json");
@@ -113,6 +120,7 @@ export async function startProbeServer({
   let server;
   const closeSelf = () => {
     runner.cancelAll();
+    auditRunner.cancelAll();
     if (server) {
       server.close();
       server.closeAllConnections?.();
@@ -191,6 +199,8 @@ export async function startProbeServer({
         const historyContext = latestRun?.config?.model
           ? storage.getHistoryContextByModel(latestRun.config.model)
           : [];
+        const auditHistory = storage.listAuditHistory({ limit: 30 });
+        const latestAudit = auditHistory[0] ? storage.getAuditRunById(auditHistory[0].id) : null;
         sendJson(req, res, 200, {
           gatewayUrl,
           gatewayError,
@@ -205,6 +215,11 @@ export async function startProbeServer({
           historyPage,
           historyContext,
           history: historyPage.items,
+          relayAudit: {
+            meta: getRelayAuditMetadata(),
+            latestAudit,
+            history: auditHistory,
+          },
         });
         return;
       }
@@ -371,6 +386,119 @@ export async function startProbeServer({
         }
       }
 
+      // --- Relay Audit (20-probe deep gateway forensics) ---
+      if (method === "GET" && pathname === "/api/relay-audit/meta") {
+        sendJson(req, res, 200, getRelayAuditMetadata());
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/relay-audit/history") {
+        sendJson(req, res, 200, {
+          items: storage.listAuditHistory({ limit: url.searchParams.get("limit") || 30 }),
+        });
+        return;
+      }
+
+      if (method === "DELETE" && pathname === "/api/relay-audit/history") {
+        storage.clearAuditHistory();
+        sendJson(req, res, 200, { ok: true });
+        return;
+      }
+
+      const auditHistoryItemMatch = pathname.match(/^\/api\/relay-audit\/history\/([a-zA-Z0-9_-]+)$/);
+      if (auditHistoryItemMatch) {
+        const [, runId] = auditHistoryItemMatch;
+        if (method === "DELETE") {
+          const deleted = storage.deleteAuditRun(runId);
+          sendJson(req, res, 200, { ok: true, deleted });
+          return;
+        }
+      }
+
+      if (method === "POST" && pathname === "/api/relay-audit") {
+        const body = await readJsonBody(req);
+        const run = auditRunner.startAudit(body);
+        sendJson(req, res, 200, { runId: run.id, run });
+        return;
+      }
+
+      const auditMatch = pathname.match(
+        /^\/api\/relay-audit\/([a-zA-Z0-9_-]+)(?:\/(events|cancel|markdown))?$/
+      );
+      if (auditMatch) {
+        const [, runId, sub] = auditMatch;
+        if (!sub && method === "GET") {
+          const run = auditRunner.getAuditRun(runId);
+          if (!run) {
+            sendJson(req, res, 404, { error: "Audit run not found" });
+            return;
+          }
+          sendJson(req, res, 200, { run });
+          return;
+        }
+        if (sub === "cancel" && method === "POST") {
+          const ok = auditRunner.cancelAudit(runId);
+          sendJson(req, res, 200, { ok });
+          return;
+        }
+        if (sub === "markdown" && method === "GET") {
+          const run = auditRunner.getAuditRun(runId);
+          if (!run) {
+            sendJson(req, res, 404, { error: "Audit run not found" });
+            return;
+          }
+          sendJson(req, res, 200, {
+            filename: `${run.id}-${String(run.config?.model || "audit").replace(/[^a-zA-Z0-9._-]+/g, "_")}.md`,
+            markdown: buildAuditMarkdown(run),
+          });
+          return;
+        }
+        if (sub === "events" && method === "GET") {
+          const run = auditRunner.getAuditRun(runId);
+          if (!run) {
+            sendJson(req, res, 404, { error: "Audit run not found" });
+            return;
+          }
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache, no-transform",
+            Connection: "keep-alive",
+            "X-Accel-Buffering": "no",
+            ...buildCorsHeaders(req),
+          });
+          res.flushHeaders?.();
+
+          const sendEvent = (name, data) => {
+            if (res.writableEnded) return;
+            res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
+          };
+
+          sendEvent("snapshot", run);
+          if (run.status !== "running") {
+            sendEvent("run_done", run);
+            res.end();
+            return;
+          }
+
+          const unsubscribe = auditRunner.subscribe(runId, (name, data) => {
+            sendEvent(name, data);
+            if (name === "run_done") {
+              res.end();
+            }
+          });
+
+          const heartbeat = setInterval(() => {
+            if (!res.writableEnded) res.write(": ping\n\n");
+          }, 15000);
+
+          req.on("close", () => {
+            clearInterval(heartbeat);
+            unsubscribe?.();
+          });
+          return;
+        }
+      }
+
       sendJson(req, res, 404, { error: "Not found" });
     } catch (err) {
       if (!res.headersSent) {
@@ -421,5 +549,6 @@ export async function startProbeServer({
     close: closeSelf,
     storage,
     runner,
+    auditRunner,
   };
 }

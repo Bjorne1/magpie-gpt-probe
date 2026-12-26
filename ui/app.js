@@ -48,6 +48,7 @@
       layer: "",
     },
     eventSource: null,
+    activeMode: "quick",
     activeTab: "report",
     analysisLayer: null,
     includeHistoryPeers: false,
@@ -60,6 +61,12 @@
   const el = {
     gatewayBadge: $("gatewayBadge"),
     errorBanner: $("errorBanner"),
+    quickTopActions: $("quickTopActions"),
+    auditTopActions: $("auditTopActions"),
+    viewQuickProbe: $("viewQuickProbe"),
+    viewRelayAudit: $("viewRelayAudit"),
+    modeBtnQuick: $("modeBtnQuick"),
+    modeBtnAudit: $("modeBtnAudit"),
     runBtn: $("runBtn"),
     cancelBtn: $("cancelBtn"),
     selCount: $("selCount"),
@@ -321,12 +328,23 @@
     syncLayersUi();
   }
 
+  function switchMode(mode) {
+    state.activeMode = mode === "audit" ? "audit" : "quick";
+    const isAudit = state.activeMode === "audit";
+    el.modeBtnQuick?.classList.toggle("active", !isAudit);
+    el.modeBtnAudit?.classList.toggle("active", isAudit);
+    el.viewQuickProbe?.classList.toggle("hidden", isAudit);
+    el.viewRelayAudit?.classList.toggle("hidden", !isAudit);
+    el.quickTopActions?.classList.toggle("hidden", isAudit);
+    el.auditTopActions?.classList.toggle("hidden", !isAudit);
+  }
+
   function switchTab(name) {
     state.activeTab = name;
-    document.querySelectorAll(".tab").forEach((t) => {
+    document.querySelectorAll(".tab[data-tab]").forEach((t) => {
       t.classList.toggle("active", t.dataset.tab === name);
     });
-    document.querySelectorAll(".tab-panel").forEach((p) => {
+    document.querySelectorAll("#viewQuickProbe .tab-panel").forEach((p) => {
       p.classList.toggle("active", p.id === `tab-${name}`);
     });
     el.clearHistoryBtn.classList.toggle(
@@ -776,6 +794,7 @@
                 <span data-progress-pin="${esc(item.pin)}">${esc(item.progressText || "")}</span>
                 <span>耗时 ${formatMs(item.elapsedMs)}</span>
                 <span>Token: ${formatTokens(item.usage)}</span>
+                <button class="btn btn-xs" type="button" data-open-audit-pin="${esc(item.pin)}" title="带入该账号与模型进入 20 项深度网关审计">深度审计 →</button>
               </div>
             </div>
             <div class="stage-grid">
@@ -1560,6 +1579,7 @@
       state.accounts = res.accounts || [];
       renderModelOptions();
       renderAccounts();
+      window.RelayAuditUI?.syncAccounts?.(state.accounts);
     } catch (err) {
       showError(`刷新账号失败: ${err.message}`);
     } finally {
@@ -1628,11 +1648,22 @@
     await api(`/probe/${encodeURIComponent(state.currentRun.id)}/cancel`, { method: "POST" }).catch(() => {});
   });
 
-  document.querySelectorAll(".tab").forEach((t) => {
+  el.modeBtnQuick?.addEventListener("click", () => switchMode("quick"));
+  el.modeBtnAudit?.addEventListener("click", () => switchMode("audit"));
+
+  document.querySelectorAll(".tab[data-tab]").forEach((t) => {
     t.addEventListener("click", () => switchTab(t.dataset.tab));
   });
 
   el.reportContainer.addEventListener("click", (ev) => {
+    const auditBtn = ev.target.closest("[data-open-audit-pin]");
+    if (auditBtn) {
+      const pin = auditBtn.dataset.openAuditPin;
+      const model = state.currentRun?.config?.model || el.modelInput.value.trim();
+      window.RelayAuditUI?.prefillFromQuickProbe?.({ pin, model });
+      switchMode("audit");
+      return;
+    }
     const layerJump = ev.target.closest("[data-open-layer]");
     if (layerJump) {
       focusPinInTab(layerJump.dataset.openLayer, layerJump.dataset.pin || "");
@@ -1796,6 +1827,13 @@
 
       renderBankStatus(data.bank);
       renderModelOptions();
+      window.RelayAuditUI?.init?.({
+        api,
+        showError,
+        accounts: state.accounts,
+        defaultModel: el.modelInput.value,
+        relayAudit: data.relayAudit,
+      });
 
       // Auto-select provider if opened from Magpie provider menu action (?provider=...)
       const focusProvider = qs.get("provider");
