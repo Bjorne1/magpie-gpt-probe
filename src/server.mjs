@@ -264,6 +264,9 @@ export async function startProbeServer({
           query: url.searchParams.get("q") || "",
           model: url.searchParams.get("model") || "",
           layer: url.searchParams.get("layer") || "",
+          view: url.searchParams.get("view") || "",
+          provider: url.searchParams.get("provider") || "",
+          pin: url.searchParams.get("pin") || "",
         });
         sendJson(req, res, 200, { ...result, history: result.items });
         return;

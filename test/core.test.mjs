@@ -339,6 +339,14 @@ describe("HTTP server + mock Magpie gateway integration", () => {
       expect(histPage.items.length).toBe(1);
       expect(histPage.items[0].items[0].l3.html).toBeUndefined();
 
+      const { provider, pin } = finalRes.run.items[0];
+      const filters = new URLSearchParams({ view: "l3", provider, pin });
+      const visual = await fetch(`${srv.url}/api/history?${filters}`).then(r => r.json());
+      expect(visual.items[0].metrics).toEqual({ hasSvg: true, hasAnimation: true });
+      expect(visual.items[0].pin).toBe(pin);
+      filters.set("provider", "other");
+      expect((await fetch(`${srv.url}/api/history?${filters}`).then(r => r.json())).total).toBe(0);
+
       const detailRes = await fetch(`${srv.url}/api/history/${started.runId}`).then((r) => r.json());
       expect(detailRes.run.id).toBe(started.runId);
       expect(detailRes.run.items[0].l3.html).toContain("<svg");
@@ -601,6 +609,43 @@ describe("Token & latency comparative analysis", () => {
 });
 
 describe("Storage split index/details, pagination, and legacy migration", () => {
+  test("layer history filters individual executed accounts before pagination and reads legacy metrics", () => {
+    const dir = makeTempDir();
+    const storage = createStorage(dir);
+    storage.appendRun({
+      id: "mixed", createdAt: new Date().toISOString(),
+      config: { model: "gpt-test", layers: { l1: true, l2: true } },
+      items: [
+        { provider: "a", providerName: "Alpha", pin: "a/1", label: "first",
+          l1: { status: "ok", topPStatus: "ok", audioStatus: "ok", text: { ok: true, firstByteMs: 20 } },
+          l2: { status: "mismatch", topCandidates: [{ model: "other", score: 0, family: "test" }] } },
+        { provider: "a", pin: "a/2", label: "second", l1: { status: "error" }, l2: { status: "skipped" } },
+        { provider: "b", pin: "b/1", label: "third", l2: { status: "error" }, l3: { status: "disabled" } },
+      ],
+    });
+    const page = storage.listHistory({ view: "l2", pageSize: 1, page: 2 });
+    expect(page.total).toBe(2);
+    expect(page.batchCount).toBe(1);
+    expect(page.items[0].pin).toBe("b/1");
+    expect(page.items[0].status).toBe("error");
+    expect(storage.listHistory({ view: "l3" }).total).toBe(0);
+    expect(storage.listHistory({ provider: "a", query: "third" }).total).toBe(0);
+    expect(storage.listHistory({ provider: "a", pin: "b/1" }).total).toBe(0);
+    const filtered = storage.listHistory({ view: "l2", provider: "a", model: "GPT-test", query: "alpha" });
+    expect(filtered.accounts.map(a => a.value)).toEqual(["a/1", "a/2"]);
+    expect(filtered.total).toBe(1);
+    expect(filtered.items[0].metrics.score).toBe(0);
+    expect(storage.listHistory({ view: "l1", pin: "a/2" }).items[0].status).toBe("error");
+
+    const legacy = JSON.stringify(storage.getHistory(), (key, value) => key === "metrics" ? undefined : value);
+    writeFileSync(join(dir, "history-index.json"), legacy);
+    const reopened = createStorage(dir);
+    expect(reopened.listHistory({ view: "l2" }).items[0].metrics).toEqual(filtered.items[0].metrics);
+    expect(reopened.listHistory({ view: "l1" }).items[0].metrics).toEqual({
+      textStatus: "ok", topPStatus: "ok", audioStatus: "ok", firstByteMs: 20,
+    });
+  });
+
   test("retains more than 30 runs, strips heavy payloads from index, paginates/filters, and deletes single runs", () => {
     const dir = makeTempDir();
     const storage = createStorage(dir);

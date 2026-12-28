@@ -46,6 +46,9 @@
       query: "",
       model: "",
       layer: "",
+      view: "",
+      provider: "",
+      pin: "",
     },
     eventSource: null,
     activeMode: "quick",
@@ -114,6 +117,9 @@
     l2Container: $("l2Container"),
     galleryContainer: $("galleryContainer"),
     historyContainer: $("historyContainer"),
+    historyViews: $("historyViews"),
+    histProviderFilter: $("histProviderFilter"),
+    histAccountFilter: $("histAccountFilter"),
     histSearchInput: $("histSearchInput"),
     histModelFilter: $("histModelFilter"),
     histLayerFilter: $("histLayerFilter"),
@@ -335,7 +341,7 @@
     });
     el.clearHistoryBtn.classList.toggle(
       "hidden",
-      name !== "history" || (state.historyPage?.totalAll || 0) === 0
+      name !== "history" || !!state.historyPage.view || (state.historyPage?.totalAll || 0) === 0
     );
   }
 
@@ -1385,16 +1391,47 @@
     renderGallery(run);
   }
 
-  function renderHistoryModelOptions(models) {
-    const prev = state.historyFilter.model || "";
-    const opts = [
-      `<option value="">全部模型</option>`,
-      ...(models || []).map(
-        (m) => `<option value="${esc(m)}" ${m === prev ? "selected" : ""}>${esc(m)}</option>`
-      ),
-    ];
-    el.histModelFilter.innerHTML = opts.join("");
-    el.histModelFilter.value = prev;
+  function historyOptions(select, title, options, key) {
+    const selected = state.historyFilter[key];
+    select.replaceChildren(new Option(title, ""));
+    for (const { value, label } of options || []) {
+      select.add(new Option(label, value));
+    }
+    if (selected && !options?.some(o => o.value === selected)) {
+      select.add(new Option(selected, selected));
+    }
+    select.value = selected;
+  }
+
+  function renderLayerHistory(view, rows) {
+    const headings = {
+      l1: ["文本", "音频", "top_p", "文本首字节"],
+      l2: ["首选模型", "模型家族", "首选得分"],
+      l3: ["SVG", "动画"],
+    };
+    const labels = {
+      ok: "通过", degraded: "疑似降智", error: "失败", mismatch: "疑似换模",
+      inconclusive: "样本不足", warn: "需复核", missing: "缺失", na: "不适用", skipped: "跳过",
+    };
+    const flag = value => value == null ? "—" : value ? "有" : "无";
+    const headers = ["时间", "服务商", "账号", "模型", ...headings[view], "耗时", "判定"];
+    const body = rows.map(row => {
+      const m = row.metrics;
+      const fields = view === "l1"
+        ? [labels[m.textStatus], labels[m.audioStatus], labels[m.topPStatus], formatMs(m.firstByteMs)]
+        : view === "l2" ? [m.prediction, m.family, m.score]
+        : [flag(m.hasSvg), flag(m.hasAnimation)];
+      const values = [new Date(row.createdAt).toLocaleString(), row.provider, row.label,
+        row.model, ...fields, formatMs(row.elapsedMs)];
+      const verdict = view === "l2" && row.status === "ok" ? "匹配" : labels[row.status];
+      return `<tr class="hist-row" data-run-id="${esc(row.id)}" data-view="${view}" data-pin="${esc(row.pin)}">
+        ${values.map(value => `<td class="col-nowrap">${esc(value ?? "—")}</td>`).join("")}
+        <td><button type="button" class="btn btn-xs ${verdictBadgeClass(row.status)}"
+          title="查看检测详情">${esc(verdict || row.status)} ›</button></td></tr>`;
+    }).join("");
+    el.historyContainer.innerHTML = `<div class="hist-table-wrap"><table class="hist-table">
+      <thead><tr>${headers.map(h => `<th class="col-nowrap">${h}</th>`).join("")}</tr></thead>
+      <tbody>${body}</tbody></table></div>`;
   }
 
   function renderHistoryPagination() {
@@ -1450,19 +1487,34 @@
   function renderHistory() {
     const hp = state.historyPage;
     const itemsList = hp?.items || [];
-    const totalAll = hp?.totalAll ?? itemsList.length;
+    const totalAll = hp.batchCount ?? hp.totalAll ?? itemsList.length;
+    const filter = state.historyFilter;
+    for (const button of el.historyViews.querySelectorAll("[data-view]")) {
+      const active = button.dataset.view === (hp.view || "");
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-pressed", String(active));
+    }
+    el.histLayerFilter.hidden = !!hp.view;
+    historyOptions(el.histProviderFilter, "全部服务商", hp.providers, "provider");
+    historyOptions(el.histAccountFilter, "全部账号", hp.accounts, "pin");
+    historyOptions(el.histModelFilter, "全部模型", hp.models.map(value => ({ value, label: value })), "model");
 
     el.tabBtnHistory.textContent = `历史记录${totalAll ? ` (${totalAll})` : ""}`;
-    el.clearHistoryBtn.classList.toggle("hidden", state.activeTab !== "history" || totalAll === 0);
-    renderHistoryModelOptions(hp?.models || []);
+    el.clearHistoryBtn.classList.toggle("hidden", state.activeTab !== "history" || !!hp.view || totalAll === 0);
 
     if (itemsList.length === 0) {
       const hasFilter = Boolean(
-        state.historyFilter.query || state.historyFilter.model || state.historyFilter.layer
+        filter.query || filter.model || filter.provider || filter.pin || (!hp.view && filter.layer)
       );
       el.historyContainer.innerHTML = `<div class="empty-state">${
         hasFilter ? "当前筛选条件下没有匹配的历史记录。" : "暂无历史检测记录。"
       }</div>`;
+      renderHistoryPagination();
+      return;
+    }
+
+    if (hp.view) {
+      renderLayerHistory(hp.view, itemsList);
       renderHistoryPagination();
       return;
     }
@@ -1574,23 +1626,20 @@
     renderHistoryPagination();
   }
 
+  let historyRequest = 0;
   async function loadHistoryPage(page = state.historyPage.page) {
     const params = new URLSearchParams();
     params.set("page", String(Math.max(1, page)));
     params.set("pageSize", String(state.historyPage.pageSize || 20));
     if (state.historyFilter.query) params.set("q", state.historyFilter.query);
-    if (state.historyFilter.model) params.set("model", state.historyFilter.model);
-    if (state.historyFilter.layer) params.set("layer", state.historyFilter.layer);
+    const request = ++historyRequest;
+    for (const key of ["model", "view", "provider", "pin", "layer"]) {
+      if (key === "layer" && state.historyFilter.view) continue;
+      if (state.historyFilter[key]) params.set(key, state.historyFilter[key]);
+    }
     const res = await api(`/history?${params.toString()}`);
-    state.historyPage = {
-      items: res.items || [],
-      total: res.total ?? 0,
-      totalAll: res.totalAll ?? res.total ?? 0,
-      page: res.page ?? 1,
-      pageSize: res.pageSize ?? state.historyPage.pageSize,
-      totalPages: res.totalPages ?? 1,
-      models: res.models || [],
-    };
+    if (request !== historyRequest) return;
+    state.historyPage = res;
     renderHistory();
   }
 
@@ -1998,7 +2047,13 @@
       state.historyContext = detail.historyContext || [];
       renderAllResults(state.currentRun);
       syncRunButtons();
-      switchTab("report");
+      const { view, pin } = row.dataset;
+      if (view === "l3") {
+        const item = detail.run.items.find(i => i.pin === pin);
+        if (item?.l3?.html) focusPinInTab("gallery", pin);
+        else switchTab("report");
+      } else if (view) focusPinInTab(view, pin);
+      else switchTab("report");
     } catch (err) {
       showError(`加载历史详情失败: ${err.message}`);
     }
@@ -2022,15 +2077,21 @@
     }, 220);
   });
 
-  el.histModelFilter.addEventListener("change", () => {
-    state.historyFilter.model = el.histModelFilter.value;
-    loadHistoryPage(1).catch((err) => showError(`筛选历史失败: ${err.message}`));
-  });
+  function updateHistoryFilter(key, value) {
+    clearTimeout(histSearchTimer);
+    state.historyFilter[key] = value;
+    if (key === "provider") state.historyFilter.pin = "";
+    loadHistoryPage(1).catch(err => showError(`筛选历史失败: ${err.message}`));
+  }
 
-  el.histLayerFilter.addEventListener("change", () => {
-    state.historyFilter.layer = el.histLayerFilter.value;
-    loadHistoryPage(1).catch((err) => showError(`筛选历史失败: ${err.message}`));
+  el.historyViews.addEventListener("click", ev => {
+    const button = ev.target.closest("[data-view]");
+    if (button) updateHistoryFilter("view", button.dataset.view);
   });
+  for (const [select, key] of [[el.histProviderFilter, "provider"], [el.histAccountFilter, "pin"],
+    [el.histModelFilter, "model"], [el.histLayerFilter, "layer"]]) {
+    select.addEventListener("change", () => updateHistoryFilter(key, select.value));
+  }
 
   el.histPageSizeSelect.addEventListener("change", () => {
     state.historyPage.pageSize = Number(el.histPageSizeSelect.value) || 20;
@@ -2068,15 +2129,7 @@
       state.defaultL3Prompt = data.defaults?.l3Prompt || "";
       state.historyContext = data.historyContext || [];
       if (data.historyPage) {
-        state.historyPage = {
-          items: data.historyPage.items || [],
-          total: data.historyPage.total ?? 0,
-          totalAll: data.historyPage.totalAll ?? data.historyPage.total ?? 0,
-          page: data.historyPage.page ?? 1,
-          pageSize: data.historyPage.pageSize ?? 20,
-          totalPages: data.historyPage.totalPages ?? 1,
-          models: data.historyPage.models || [],
-        };
+        state.historyPage = data.historyPage;
       } else {
         const list = data.history || [];
         state.historyPage = {

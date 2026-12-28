@@ -239,7 +239,15 @@
       </div>
 
       <div class="tab-panel" id="tab-history">
+        <div class="hist-toolbar" id="historyViews" role="group" aria-label="历史视图">
+          <button class="tab active" type="button" data-view="" aria-pressed="true">全部批次</button>
+          <button class="tab" type="button" data-view="l1" aria-pressed="false">L1 硬探针</button>
+          <button class="tab" type="button" data-view="l2" aria-pressed="false">L2 行为指纹</button>
+          <button class="tab" type="button" data-view="l3" aria-pressed="false">L3 视觉检测</button>
+        </div>
         <div class="hist-toolbar" id="historyToolbar">
+          <select class="select select-xs" id="histProviderFilter" aria-label="服务商"></select>
+          <select class="select select-xs" id="histAccountFilter" aria-label="账号"></select>
           <input class="input search-input" id="histSearchInput" type="search" placeholder="搜索服务商 / 账号 / 模型 / Run ID…">
           <select class="select select-xs" id="histModelFilter" title="按模型筛选">
             <option value="">全部模型</option>

@@ -67,10 +67,35 @@ function compactRunForDisk(run) {
   };
 }
 
+function isExecuted(result) {
+  return !!result?.status && !["disabled", "skipped", "queued", "running", "cancelled"].includes(result.status);
+}
+
+function historyMetrics(result, layer) {
+  if (layer === "l1") {
+    return {
+      textStatus: result.text?.ok == null ? undefined : result.text.ok ? "ok" : "error",
+      topPStatus: result.topPStatus,
+      audioStatus: result.audioStatus,
+      firstByteMs: result.text?.firstByteMs,
+    };
+  }
+  if (layer === "l2") {
+    const top = result.topCandidates?.[0];
+    return {
+      prediction: result.predictionName || result.prediction || top?.displayName || top?.model,
+      family: result.familyPrediction || top?.family,
+      score: top?.score,
+    };
+  }
+  return { hasSvg: result.stats?.hasSvg, hasAnimation: result.stats?.hasAnimation };
+}
+
 function buildLayerIndexSummary(layerObj, layer) {
   if (!layerObj || typeof layerObj !== "object") return null;
   const base = {
     status: layerObj.status || "error",
+    metrics: isExecuted(layerObj) ? historyMetrics(layerObj, layer) : undefined,
     protocol: layerObj.protocol || null,
     elapsedMs: Number(layerObj.elapsedMs || 0),
     usage: layerObj.usage || null,
@@ -377,7 +402,10 @@ export function createStorage(dataDir) {
     return getHistoryIndex().filter((r) => normalizeModelKey(r.config?.model) === key);
   }
 
-  function listHistory({ page = 1, pageSize = 20, query = "", model = "", layer = "" } = {}) {
+  function listHistory({
+    page = 1, pageSize = 20, query = "", model = "", layer = "",
+    view = "", provider = "", pin = "",
+  } = {}) {
     const all = getHistoryIndex();
     const q = String(query || "").trim().toLowerCase();
     const modelFilter = String(model || "").trim().toLowerCase();
@@ -385,40 +413,75 @@ export function createStorage(dataDir) {
       ? String(layer).toLowerCase()
       : "";
 
+    const detail = ["l1", "l2", "l3"].includes(view);
     const modelSet = new Set();
-    for (const r of all) {
-      if (r.config?.model) modelSet.add(r.config.model);
+    const providers = new Map();
+    const accounts = new Map();
+    const filtered = [];
+    let totalAll = 0;
+    for (const run of all) {
+      const name = run.config?.model || "";
+      if (name) modelSet.add(name);
+      const matchesRun = (!modelFilter || name.toLowerCase() === modelFilter)
+        && (detail || !layerFilter || run.config?.layers?.[layerFilter]);
+      const matchesQuery = !q || `${name} ${run.id}`.toLowerCase().includes(q);
+      let batchMatch = !provider && !pin && matchesQuery;
+      for (const item of run.items || []) {
+        if (item.provider && !providers.has(item.provider)) {
+          const label = item.providerName && item.providerName !== item.provider
+            ? `${item.providerName} (${item.provider})` : item.provider;
+          providers.set(item.provider, label);
+        }
+        if ((!provider || item.provider === provider) && item.pin && !accounts.has(item.pin)) {
+          accounts.set(item.pin, `${item.provider} / ${item.label || item.pin}`);
+        }
+        if (detail) {
+          if (!isExecuted(item[view])) continue;
+          totalAll++;
+        }
+        if (!matchesRun || (provider && item.provider !== provider) || (pin && item.pin !== pin)) continue;
+        if (!matchesQuery && ![item.provider, item.providerName, item.label, item.pin, item.verdictLabel]
+          .some(value => value?.toLowerCase().includes(q))) continue;
+        if (detail) filtered.push({ run, item });
+        else batchMatch = true;
+      }
+      if (!detail && matchesRun && batchMatch) filtered.push(run);
     }
     const models = [...modelSet].sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-
-    const filtered = all.filter((run) => {
-      if (modelFilter && String(run.config?.model || "").toLowerCase() !== modelFilter) {
-        return false;
-      }
-      if (layerFilter && !run.config?.layers?.[layerFilter]) {
-        return false;
-      }
-      if (q) {
-        const providersText = (run.items || [])
-          .map((it) => `${it.provider} ${it.label} ${it.pin} ${it.verdictLabel || ""}`)
-          .join(" ");
-        const hay = `${run.config?.model || ""} ${providersText} ${run.id}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
+    const options = map => Array.from(map, ([value, label]) => ({ value, label }))
+      .sort((a, b) => a.label.localeCompare(b.label, "zh"));
 
     const safePageSize = Math.max(1, Math.min(100, Number.parseInt(pageSize, 10) || 20));
     const total = filtered.length;
     const totalPages = Math.max(1, Math.ceil(total / safePageSize));
     const safePage = Math.max(1, Math.min(totalPages, Number.parseInt(page, 10) || 1));
     const start = (safePage - 1) * safePageSize;
-    const items = filtered.slice(start, start + safePageSize);
+    const rows = filtered.slice(start, start + safePageSize);
+    // Older indexes lack metrics. Read each visible batch once, keeping raw replies off the wire.
+    let cachedRun;
+    const items = !detail ? rows : rows.map(({ run, item }) => {
+      const result = item[view];
+      let metrics = result.metrics;
+      if (!metrics) {
+        if (cachedRun?.id !== run.id) cachedRun = getRunById(run.id);
+        const full = cachedRun?.items?.find(entry => entry.pin === item.pin)?.[view];
+        metrics = historyMetrics(full || result, view);
+      }
+      return {
+        id: run.id, createdAt: run.createdAt, model: run.config?.model,
+        provider: item.provider, label: item.label, pin: item.pin,
+        status: result.status, elapsedMs: result.elapsedMs, metrics,
+      };
+    });
 
     return {
       items,
       total,
-      totalAll: all.length,
+      view: detail ? view : "",
+      providers: options(providers),
+      accounts: options(accounts),
+      batchCount: all.length,
+      totalAll: detail ? totalAll : all.length,
       page: safePage,
       pageSize: safePageSize,
       totalPages,

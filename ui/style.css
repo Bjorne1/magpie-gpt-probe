@@ -1039,6 +1039,7 @@ html, body {
   gap: 7px;
   margin-bottom: 10px;
 }
+.hist-toolbar select { max-width: min(220px, 100%); }
 .hist-table-wrap {
   overflow-x: auto;
 }
