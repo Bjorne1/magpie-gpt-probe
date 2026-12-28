@@ -35,6 +35,17 @@ afterAll(() => {
 });
 
 describe("GPT model and account filtering", () => {
+  test("favorite models persist in default-first order independently of the last probe", () => {
+    const dataDir = makeTempDir();
+    writeFileSync(join(dataDir, "settings.json"), JSON.stringify({ model: "legacy-model" }));
+    const storage = createStorage(dataDir);
+    expect(storage.getSettings().favoriteModels).toEqual(["gpt-6.3-astra"]);
+    storage.saveSettings({ favoriteModels: [" other-model ", "gpt-7", "other-model", "", null] });
+    storage.saveSettings({ model: "temporary" });
+    expect(createStorage(dataDir).getSettings().favoriteModels).toEqual(["other-model", "gpt-7"]);
+    expect(storage.saveSettings({ favoriteModels: [] }).favoriteModels).toEqual(["gpt-6.3-astra"]);
+  });
+
   test("accepts standard GPT/Codex/o-series models and rejects non-GPT or format aliases", () => {
     expect(isStandardGptModel("gpt-6.3-astra")).toBe(true);
     expect(isStandardGptModel("gpt-5-codex")).toBe(true);
@@ -889,6 +900,9 @@ describe("Relay Audit (20-probe deep gateway forensics)", async () => {
       dataDir: makeTempDir(),
     });
     try {
+      const controls = await fetch(`${srv.url}/controls.js`);
+      expect(controls.status).toBe(200);
+      expect(await controls.text()).toContain("ModelControls");
       const jsRes = await fetch(`${srv.url}/relay-audit.js`);
       expect(jsRes.status).toBe(200);
       expect(await jsRes.text()).toContain("RelayAuditUI");

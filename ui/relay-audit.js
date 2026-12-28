@@ -189,9 +189,7 @@
   function renderAccounts() {
     if (!el.accountList) return;
     const targetModel = el.modelInput?.value.trim() || "";
-    if (el.filterMatchModelBtn) {
-      el.filterMatchModelBtn.textContent = targetModel ? `仅含 ${targetModel}` : "仅含目标模型";
-    }
+    el.refreshModels?.();
     const visible = getVisibleAccounts();
     updateEstimateAndButtons();
 
@@ -1156,12 +1154,6 @@
       renderAccounts();
     });
 
-    el.filterMatchModelBtn?.addEventListener("click", () => {
-      state.filterMatchModel = !state.filterMatchModel;
-      el.filterMatchModelBtn.classList.toggle("on", state.filterMatchModel);
-      renderAccounts();
-    });
-
     el.filterGptBtn?.addEventListener("click", () => {
       state.filterGpt = !state.filterGpt;
       el.filterGptBtn.classList.toggle("on", state.filterGpt);
@@ -1406,7 +1398,8 @@
       clearSelBtn: $("auditClearSelBtn"),
       searchInput: $("auditSearchInput"),
       filterOnBtn: $("auditFilterOnBtn"),
-      filterMatchModelBtn: $("auditFilterMatchModelBtn"),
+      filterMatchModel: $("auditFilterMatchModel"),
+      manageModels: $("auditFilterMatchModel").parentElement.querySelector(".manage-models"),
       filterGptBtn: $("auditFilterGptBtn"),
       accountList: $("auditAccountList"),
       modelInput: $("auditModelInput"),
@@ -1428,6 +1421,7 @@
       el.modelInput.value = defaultModel;
     }
 
+    el.refreshModels = window.ModelControls.bind(el, state);
     bindEvents();
     applyPreset("standard");
     renderAccounts();

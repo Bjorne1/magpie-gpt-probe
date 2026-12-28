@@ -138,6 +138,7 @@ export function createStorage(dataDir) {
 
   const defaultSettings = {
     model: DEFAULT_MODEL,
+    favoriteModels: [DEFAULT_MODEL],
     protocol: "responses",
     l12Effort: DEFAULT_L12_EFFORT,
     l3Effort: DEFAULT_L3_EFFORT,
@@ -302,6 +303,14 @@ export function createStorage(dataDir) {
     writeJsonAtomic(historyIndexPath, index);
   }
 
+  // The first favorite is the startup model, independent of the last probe.
+  function normalizeFavorites(values) {
+    const models = Array.isArray(values)
+      ? values.filter((m) => typeof m === "string").map((m) => m.trim()).filter(Boolean)
+      : [];
+    return models.length ? [...new Set(models)] : [DEFAULT_MODEL];
+  }
+
   function getSettings() {
     if (!settingsCache) {
       const saved = readJsonSafe(settingsPath, {});
@@ -309,6 +318,7 @@ export function createStorage(dataDir) {
         ...defaultSettings,
         ...(saved && typeof saved === "object" ? saved : {}),
       };
+      settingsCache.favoriteModels = normalizeFavorites(settingsCache.favoriteModels);
       if (typeof settingsCache.l3Prompt !== "string" || !settingsCache.l3Prompt.trim()) {
         settingsCache.l3Prompt = DEFAULT_L3_PROMPT;
       }
@@ -319,6 +329,7 @@ export function createStorage(dataDir) {
   function saveSettings(patch) {
     const current = getSettings();
     const next = { ...current };
+    if (Array.isArray(patch.favoriteModels)) next.favoriteModels = normalizeFavorites(patch.favoriteModels);
     if (typeof patch.model === "string" && patch.model.trim()) next.model = patch.model.trim();
     if (["responses", "chat", "auto"].includes(patch.protocol)) next.protocol = patch.protocol;
     if (typeof patch.l12Effort === "string" && patch.l12Effort) next.l12Effort = patch.l12Effort;

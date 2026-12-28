@@ -76,11 +76,11 @@
     refreshAcctBtn: $("refreshAcctBtn"),
     searchInput: $("searchInput"),
     filterOnBtn: $("filterOnBtn"),
-    filterMatchModelBtn: $("filterMatchModelBtn"),
+    filterMatchModel: $("filterMatchModel"),
+    manageModels: $("filterMatchModel").parentElement.querySelector(".manage-models"),
     filterGptBtn: $("filterGptBtn"),
     accountList: $("accountList"),
     modelInput: $("modelInput"),
-    modelOptions: $("modelOptions"),
     protocolSelect: $("protocolSelect"),
     l12EffortSelect: $("l12EffortSelect"),
     l3EffortSelect: $("l3EffortSelect"),
@@ -219,28 +219,13 @@
     });
   }
 
-  function renderModelOptions() {
-    const set = new Set(["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra"]);
-    for (const a of state.accounts) {
-      if (state.filterOn && !a.on) continue;
-      for (const m of a.gptModels || []) set.add(m);
-    }
-    const sorted = [...set].sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-    el.modelOptions.innerHTML = sorted.map((m) => `<option value="${esc(m)}"></option>`).join("");
-  }
-
-  function syncMatchModelChipLabel() {
-    const m = el.modelInput.value.trim();
-    el.filterMatchModelBtn.textContent = m ? `仅含 ${m}` : "仅含目标模型";
-  }
-
   function renderAccounts() {
-    syncMatchModelChipLabel();
+    el.refreshModels?.();
     const visible = getVisibleAccounts();
     updateSelectionCounts(visible.length);
 
     if (visible.length === 0) {
-      el.accountList.innerHTML = `<div class="empty-state">当前筛选条件下没有包含「${esc(el.modelInput.value.trim() || "目标模型")}」的账号，可切换目标模型或取消「含目标模型」查看其他账号。</div>`;
+      el.accountList.innerHTML = `<div class="empty-state">当前筛选条件下没有匹配账号，可调整筛选或目标模型。</div>`;
       return;
     }
 
@@ -1818,13 +1803,6 @@
   el.filterOnBtn.addEventListener("click", () => {
     state.filterOn = !state.filterOn;
     el.filterOnBtn.classList.toggle("on", state.filterOn);
-    renderModelOptions();
-    renderAccounts();
-  });
-
-  el.filterMatchModelBtn.addEventListener("click", () => {
-    state.filterMatchModel = !state.filterMatchModel;
-    el.filterMatchModelBtn.classList.toggle("on", state.filterMatchModel);
     renderAccounts();
   });
 
@@ -1839,17 +1817,7 @@
     renderAccounts();
   });
 
-  let modelSaveTimer = null;
-  el.modelInput.addEventListener("input", () => {
-    renderAccounts();
-    clearTimeout(modelSaveTimer);
-    const val = el.modelInput.value.trim();
-    if (val) {
-      modelSaveTimer = setTimeout(() => {
-        api("/settings", { method: "POST", body: JSON.stringify({ model: val }) }).catch(() => {});
-      }, 500);
-    }
-  });
+  el.modelInput.addEventListener("input", renderAccounts);
 
   el.refreshAcctBtn.addEventListener("click", async () => {
     showError("");
@@ -1857,7 +1825,6 @@
     try {
       const res = await api("/accounts");
       state.accounts = res.accounts || [];
-      renderModelOptions();
       renderAccounts();
       window.RelayAuditUI?.syncAccounts?.(state.accounts);
     } catch (err) {
@@ -2132,7 +2099,8 @@
 
       const s = data.settings || {};
       populateEfforts(data.defaults?.efforts || ["none", "minimal", "low", "medium", "high", "xhigh"], s.l12Effort, s.l3Effort);
-      el.modelInput.value = s.model || "gpt-6.3-astra";
+      window.ModelControls.init(api, s.favoriteModels);
+      el.modelInput.value = s.favoriteModels[0];
       el.protocolSelect.value = s.protocol || "responses";
       el.l2RoundsSelect.value = String(s.l2Rounds === 1 ? 1 : 3);
       el.shortCircuitChk.checked = s.shortCircuitOnL1Fail !== false;
@@ -2140,7 +2108,7 @@
       el.l3PromptInput.value = s.l3Prompt || state.defaultL3Prompt;
 
       renderBankStatus(data.bank);
-      renderModelOptions();
+      el.refreshModels = window.ModelControls.bind(el, state);
       window.RelayAuditUI?.init?.({
         api,
         showError,

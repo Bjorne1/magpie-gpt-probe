@@ -28,6 +28,7 @@ function loadStaticAssets() {
     ["/style.css", { body: readFileSync(join(UI_DIR, "style.css")), type: "text/css; charset=utf-8" }],
     ["/token-analysis.js", { body: readFileSync(join(UI_DIR, "token-analysis.js")), type: "application/javascript; charset=utf-8" }],
     ["/relay-audit.js", { body: readFileSync(join(UI_DIR, "relay-audit.js")), type: "application/javascript; charset=utf-8" }],
+    ["/controls.js", { body: readFileSync(join(UI_DIR, "controls.js")), type: "application/javascript; charset=utf-8" }],
     ["/app.js", { body: readFileSync(join(UI_DIR, "app.js")), type: "application/javascript; charset=utf-8" }],
     ["/icon.svg", { body: readFileSync(join(PAGE_DIR, "icon.svg")), type: "image/svg+xml" }],
   ]);
